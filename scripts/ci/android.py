@@ -567,6 +567,22 @@ class Android:
             (self.root / "bin/flutter.ci-wrapper.json").unlink(missing_ok=True)
 
 
+def golden_driver_directory(project, arguments):
+    # Match DriveCommand._getTestFile. Under `dart test`, Platform.script
+    # points to a temporary kernel instead of the source driver.
+    project = project.resolve()
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--driver", type=Path)
+    parser.add_argument("-t", "--target", type=Path)
+    options, remaining = parser.parse_known_args(arguments)
+    if options.driver:
+        return (project / options.driver).resolve().parent
+    positional = (Path(arg) for arg in remaining if not arg.startswith("-") and arg.endswith(".dart"))
+    target = options.target or next(positional, Path("lib/main.dart"))
+    relative = (project / target).resolve().relative_to(project)
+    return project / "test_driver" / Path(*relative.parts[1:]).parent
+
+
 def flutter_arguments(args, root, modes):
     """Only select artifacts; preserve all test/app arguments and assertions."""
     command = next((a for a in args if not a.startswith("-")), "")
@@ -669,6 +685,8 @@ def main():
         config = json.loads((runner.root / "bin/flutter.ci-wrapper.json").read_text())
         arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
         selected, mode = flutter_arguments(arguments, runner.root, config["modes"])
+        if arguments[:1] == ["drive"] and "FLUTTER_GOLDEN_DRIVER_DIR" in os.environ:
+            os.environ["FLUTTER_GOLDEN_DRIVER_DIR"] = str(golden_driver_directory(Path.cwd(), arguments[1:]))
         with (Path(config["outputs"]) / "flutter-mode-selection.jsonl").open("a") as log:
             log.write(json.dumps({"mode": mode, "arguments": selected}) + "\n")
         original = runner.root / "bin/flutter.ci-original"

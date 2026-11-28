@@ -218,7 +218,8 @@ class GoldenComparisonTest(unittest.TestCase):
         comparator.parent.mkdir(parents=True)
         comparator.write_text("  Future<bool> compare(Uint8List imageBytes, Uri golden) async {\n"
                               "    final io.File goldenFile = _getTestFilePath(golden);\n"
-                              "    return true;\n  }\n")
+                              "    return true;\n  }\n"
+                              "    final String testScriptDir = path.dirname(testScriptPath);\n")
         self.commands = []
         self.runner.checkout = lambda revision: self.commands.append(("checkout", revision))
         self.runner.android_command = lambda *args: self.commands.append(("android", args))
@@ -231,6 +232,7 @@ class GoldenComparisonTest(unittest.TestCase):
     def test_target_comparison_cannot_inherit_update_goldens(self):
         def run(command, **kwargs):
             self.assertNotIn("UPDATE_GOLDENS", kwargs["env"])
+            self.assertEqual(Path(kwargs["env"]["FLUTTER_GOLDEN_DRIVER_DIR"]), self.driver.resolve())
             self.assertEqual((self.driver / "reference.png").read_bytes(), b"trusted baseline")
             actuals = Path(kwargs["env"]["FLUTTER_GOLDEN_ACTUALS_DIR"])
             actuals.mkdir()
@@ -241,6 +243,18 @@ class GoldenComparisonTest(unittest.TestCase):
         report = json.loads((self.outputs / "manifest.json").read_text())
         self.assertEqual(report["baseline_sha"], "b" * 40)
         self.assertTrue(report["baseline_images"])
+
+    def test_both_comparator_phases_use_the_source_driver_and_restore_on_error(self):
+        comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
+        original = comparator.read_bytes()
+        for capture in (False, True):
+            with self.subTest(capture=capture), self.assertRaisesRegex(RuntimeError, "test failed"):
+                with self.runner.local_comparator(capture=capture):
+                    patched = comparator.read_text()
+                    self.assertIn("io.Platform.environment['FLUTTER_GOLDEN_DRIVER_DIR']", patched)
+                    self.assertEqual("FLUTTER_GOLDEN_ACTUALS_DIR" in patched, capture)
+                    raise RuntimeError("test failed")
+            self.assertEqual(comparator.read_bytes(), original)
 
     def test_missing_reference_images_fails_instead_of_passing_empty_suite(self):
         self.runner.baseline_images = lambda: None

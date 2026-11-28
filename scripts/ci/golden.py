@@ -2,7 +2,7 @@
 """Compare Android screenshots with a separately built official merge-base."""
 from __future__ import annotations
 import argparse
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 import difflib
 import hashlib
 import json
@@ -152,6 +152,27 @@ class Golden:
     def android_command(self, *arguments):
         self.run([sys.executable, self.android, "--flutter-root", self.root, *arguments])
 
+    @contextmanager
+    def local_comparator(self, *, capture=False):
+        comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
+        original = comparator.read_text()
+        anchor = "final String testScriptDir = path.dirname(testScriptPath);"
+        if original.count(anchor) != 1:
+            raise ValueError("Android golden comparator changed; cannot locate the source driver's directory")
+        patched = original.replace(anchor, "final String testScriptDir = "
+                                   "io.Platform.environment['FLUTTER_GOLDEN_DRIVER_DIR'] ?? path.dirname(testScriptPath);")
+        if capture:
+            patched = capture_actuals(patched)
+        patch = "capture-actuals.patch" if capture else "baseline-comparator.patch"
+        (self.outputs / patch).write_text("".join(difflib.unified_diff(
+            original.splitlines(keepends=True), patched.splitlines(keepends=True),
+            fromfile=str(comparator.relative_to(self.root)), tofile=str(comparator.relative_to(self.root)))))
+        try:
+            comparator.write_text(patched)
+            yield
+        finally:
+            comparator.write_text(original)
+
     def checkout(self, revision):
         # Only operate in the dedicated checkout created by setup-flutter-tests.
         workspace = os.environ.get("GITHUB_WORKSPACE")
@@ -169,7 +190,8 @@ class Golden:
         self.android_command("install-flutter-wrapper", "--modes", "debug")
 
     def baseline_images(self):
-        env = {**os.environ, "UPDATE_GOLDENS": "1", "SHARD": self.suite}
+        env = {**os.environ, "UPDATE_GOLDENS": "1", "SHARD": self.suite,
+               "FLUTTER_GOLDEN_DRIVER_DIR": str(self.project / "test_driver")}
         env.pop("SWARMING_TASK_ID", None)
         env.pop("LUCI_CONTEXT", None)
         if not self.hardware:
@@ -212,7 +234,8 @@ class Golden:
         try:
             self.checkout(self.baseline)
             contexts.enter_context(session(self.outputs / "avd"))
-            self.baseline_images()
+            with self.local_comparator():
+                self.baseline_images()
             directory = self.project / "test_driver"
             inventory = golden_inventory(directory)
             if not inventory:
@@ -236,25 +259,16 @@ class Golden:
             env["SHARD"] = self.suite
             actuals = self.outputs / "actual-images"
             env["FLUTTER_GOLDEN_ACTUALS_DIR"] = str(actuals)
-            comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
-            original = comparator.read_text()
-            patched = capture_actuals(original)
-            (self.outputs / "capture-actuals.patch").write_text("".join(difflib.unified_diff(
-                original.splitlines(keepends=True), patched.splitlines(keepends=True),
-                fromfile=str(comparator.relative_to(self.root)),
-                tofile=str(comparator.relative_to(self.root)))))
-            comparator.write_text(patched)
+            env["FLUTTER_GOLDEN_DRIVER_DIR"] = str(directory)
             if "instrumented" in self.suite:
                 # Direct Gradle calls must also select the source Engine.
                 maven = Path(os.environ.get("RUNNER_TEMP", str(self.outputs))) / ("golden-maven-" + self.suite)
                 env.update(maven_repository(self.root, maven))
-            try:
+            with self.local_comparator(capture=True):
                 statuses["compare"] = self.run(
                     [self.root / "bin/cache/dart-sdk/bin/dart", "dev/bots/test.dart"],
                     env=env, log="target.log", check=False,
                 )
-            finally:
-                comparator.write_text(original)
             metadata["actual_image_count"] = len(list(actuals.glob("*.png")))
             if not statuses["compare"] and not metadata["actual_image_count"]:
                 raise ValueError("Target shard reported success without comparing screenshots")

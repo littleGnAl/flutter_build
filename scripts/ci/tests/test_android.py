@@ -498,6 +498,18 @@ class EngineSelectionTest(unittest.TestCase):
         self.git.start()
         self.addCleanup(self.git.stop)
 
+    def test_golden_paths_follow_the_driver_selected_by_flutter_drive(self):
+        project = self.root.resolve()
+        cases = [(["lib/platform_view/main.dart", "--test-arguments=test"], "test_driver/platform_view"),
+                 (["--target=lib/hcpp/main.dart"], "test_driver/hcpp"),
+                 (["-t", str(project / "lib/external_texture/main.dart")], "test_driver/external_texture"),
+                 (["--driver=test_driver/driver_test.dart", "--target=integration_test/app.dart"], "test_driver"),
+                 (["--driver", "test_driver/explicit/run.dart", "lib/ignored/main.dart"], "test_driver/explicit"),
+                 ([], "test_driver")]
+        for arguments, directory in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(android.golden_driver_directory(project, arguments), project / directory)
+
     def test_debug_profile_release_calls_use_the_corresponding_source_engines(self):
         for mode in ("debug", "profile", "release"):
             with self.subTest(mode=mode):
