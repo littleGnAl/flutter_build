@@ -16,6 +16,15 @@ gradle.beforeSettings { settings ->
     configureCentral(settings.dependencyResolutionManagement.repositories)
     configureCentral(settings.buildscript.repositories)
 }
+gradle.settingsEvaluated { settings ->
+    def repositories = settings.pluginManagement.repositories
+    if (repositories.isEmpty()) {
+        // Add-to-app hosts can include Flutter's Gradle build without declaring plugin repositories.
+        // Resolve its transitive libraries from the Central mirror before the default Plugin Portal.
+        repositories.mavenCentral()
+        repositories.gradlePluginPortal()
+    }
+}
 gradle.beforeProject { project ->
     configureCentral(project.buildscript.repositories)
     configureCentral(project.repositories)
