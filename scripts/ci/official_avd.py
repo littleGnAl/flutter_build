@@ -49,11 +49,13 @@ def check_acceleration(root, outputs):
 
 
 def swiftshader_mode(root, outputs):
-    log = outputs / "emulator-version.log"
-    run([emulator_binary(root), "-version"], log, timeout=30)
-    match = re.search(r"Android emulator version (\d+)\.(\d+)\.(\d+)", log.read_text())
+    # Even -version loads QEMU's runtime libraries outside the AVD launcher.
+    properties = emulator_binary(root).with_name("source.properties")
+    shutil.copyfile(properties, outputs / "emulator-source.properties")
+    match = re.search(r"^Pkg\.Revision[ \t]*=[ \t]*(\d+)\.(\d+)\.(\d+)\b",
+                      properties.read_text(), re.MULTILINE)
     if not match:
-        raise ValueError(f"Could not identify the pinned emulator version; see {log}")
+        raise ValueError(f"Could not read Pkg.Revision from {properties}")
     version = tuple(map(int, match.groups()))
     # Android deprecated the indirect mode names in emulator 36.4.9.
     # https://developer.android.com/studio/run/emulator-acceleration

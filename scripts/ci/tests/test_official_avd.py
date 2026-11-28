@@ -17,8 +17,11 @@ class OfficialAvdTest(unittest.TestCase):
     def emulator(self, root, exit_code=0, version="35.4.9"):
         binary = root / "src/.android_emulator/fixture/emulator/emulator"
         binary.parent.mkdir(parents=True)
-        binary.write_text(f"#!{sys.executable}\nimport sys\nprint('Android emulator version {version}' if '-version' in sys.argv else 'KVM check ' + ' '.join(sys.argv[1:]))\nsys.exit({exit_code})\n")
+        binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                          "if '-version' in sys.argv: sys.exit(127)\n"
+                          f"print('KVM check', *sys.argv[1:])\nsys.exit({exit_code})\n")
         binary.chmod(0o755)
+        binary.with_name("source.properties").write_text(f"Pkg.Revision={version}\n")
 
     def test_swiftshader_flag_matches_the_pinned_emulator_version(self):
         for version, expected in (("35.4.9", "swiftshader_indirect"),
