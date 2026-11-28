@@ -248,8 +248,39 @@ jobs:
           path: test-results
           retention-days: 14
 
-  build-compatibility:
+  gradle-dependencies:
     needs: resolve
+    if: needs.resolve.outputs.has-build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-flutter-tests
+        with:
+          flutter_repo: ${{ inputs.flutter_repo }}
+          flutter_sha: ${{ needs.resolve.outputs.sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ fromJSON(needs.resolve.outputs.build).include[0].jdk }}
+      - name: Resolve the target Flutter Gradle plugin dependencies
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/gradle-cache
+        run: python scripts/ci/android.py prepare-gradle-dependencies
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-gradle-dependencies-${{ needs.resolve.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/gradle-cache/caches/modules-2/
+            !${{ runner.temp }}/gradle-cache/caches/modules-2/**/*.lock
+            !${{ runner.temp }}/gradle-cache/caches/modules-2/**/gc.properties
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 1
+          retention-days: 3
+
+  build-compatibility:
+    needs: [resolve, gradle-dependencies]
     if: needs.resolve.outputs.has-build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -276,6 +307,10 @@ jobs:
           java-version: ${{ matrix.jdk }}
       - name: Select the task's JDK after shared bootstrap
         run: flutter config --jdk-dir "$JAVA_HOME"
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-gradle-dependencies-${{ needs.resolve.outputs.sha }}
+          path: ${{ runner.temp }}/gradle-cache/caches/modules-2
       - name: AAR / Gradle / add-to-app compatibility against baseline artifacts
         env:
           TASK_NAME: ${{ matrix.task }}

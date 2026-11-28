@@ -62,6 +62,40 @@ class AndroidConfigurationTest(unittest.TestCase):
                 self.assertIn("+        mavenCentral()", patch)
                 self.assertIn("+        gradlePluginPortal()", patch)
 
+    def test_gradle_seed_retries_only_dependency_resolution_and_reports_persistent_failure(self):
+        for failures in (1, 3):
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                build = root / "packages/flutter_tools/gradle"
+                build.mkdir(parents=True)
+                settings = build / "settings.gradle.kts"
+                settings.write_text("rootProject.name = \"flutter-gradle\"\n")
+                original = settings.read_bytes()
+                runner = android.Android(root)
+                runner.outputs = root / "results"
+                calls = []
+
+                def execute(command, cwd=None):
+                    calls.append(command)
+                    if command[0] == root / "bin/flutter":
+                        return
+                    self.assertEqual(command[0], calls[0][-1] / "example/android/gradlew")
+                    self.assertEqual(cwd, build)
+                    self.assertIn("--refresh-dependencies", command)
+                    self.assertEqual(command[-1], "help")
+                    self.assertIn("gradlePluginPortal()", settings.read_text())
+                    if len(calls) - 1 <= failures:
+                        raise subprocess.CalledProcessError(9, command)
+
+                with mock.patch.object(runner, "run", side_effect=execute), mock.patch.object(android.time, "sleep"):
+                    if failures == 3:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            runner.prepare_gradle_dependencies()
+                    else:
+                        runner.prepare_gradle_dependencies()
+                self.assertEqual(len(calls), 1 + min(failures + 1, 3))
+                self.assertEqual(settings.read_bytes(), original)
+
     def test_plugin_repository_adaptation_preserves_explicit_ref_policy_and_dry_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

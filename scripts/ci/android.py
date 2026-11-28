@@ -15,7 +15,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 
 BUILD_TASKS = (
@@ -401,6 +403,26 @@ class Android:
         test = next(t for t in config["tests"] if "android_virtual_device" in t.get("contexts", []))
         return avd_dependencies({"dependencies": test["test_dependencies"]}, config)
 
+    def prepare_gradle_dependencies(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
+            plugin = Path(directory) / "gradle_seed"
+            self.run([self.root / "bin/flutter", "create", "--template=plugin", "--platforms=android", plugin])
+            # The selected template's wrapper determines the version of `kotlin-dsl`.
+            # Configure only Flutter's Gradle plugin build before distributing its dependencies.
+            wrapper = plugin / "example/android/gradlew"
+            build = self.root / "packages/flutter_tools/gradle"
+            command = [wrapper, "--no-daemon", "--refresh-dependencies", "--console=plain",
+                       "--info", "--stacktrace", "help"]
+            with flutter_plugin_repositories(self.root, self.outputs, self.dry_run):
+                for delay in (15, 45):
+                    try:
+                        self.run(command, build)
+                        return
+                    except subprocess.CalledProcessError:
+                        print(f"Retrying Gradle dependency resolution in {delay}s", flush=True)
+                        time.sleep(delay)
+                self.run(command, build)
+
     def java(self, build=True):
         name = "ci/android_debug_unopt"
         if build:
@@ -580,6 +602,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("plan")
     sub.add_parser("native-avd")
+    sub.add_parser("prepare-gradle-dependencies")
     sub.add_parser("java")
     sub.add_parser("build-native")
     sub.add_parser("native")
@@ -617,6 +640,8 @@ def main():
             if "GITHUB_OUTPUT" in os.environ:
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     output.write(f"{key}={value}\n")
+    elif args.command == "prepare-gradle-dependencies":
+        runner.prepare_gradle_dependencies()
     elif args.command == "java":
         runner.java()
     elif args.command == "build-native":
