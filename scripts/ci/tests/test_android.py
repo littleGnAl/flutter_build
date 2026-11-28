@@ -330,6 +330,21 @@ Future<void> main() async {
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             android.avd_configuration("android_37_unknown_arm64.textpb")
 
+    def test_native_avd_uses_the_engine_tests_pinned_device(self):
+        config = "android_37_google_apis_ps16k_x64.textpb"
+        test = {"contexts": ["android_virtual_device"], "test_dependencies": [
+            {"dependency": "android_virtual_device", "version": config},
+            {"dependency": "avd_cipd_version", "version": "build_id:12345"},
+        ]}
+        runner = android.Android(Path.cwd())
+        with mock.patch.object(runner, "config", return_value={"tests": [{}, test]}):
+            device = runner.native_avd()
+            self.assertEqual(device["avd_config"], config)
+            self.assertEqual(device["avd_cipd_version"], "build_id:12345")
+            test["test_dependencies"].pop()
+            with self.assertRaisesRegex(ValueError, "avd_cipd_version"):
+                runner.native_avd()
+
     def test_task_dependencies_do_not_hide_platform_avd_and_new_tasks_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

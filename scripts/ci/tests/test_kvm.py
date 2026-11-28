@@ -22,14 +22,16 @@ def kvm_steps():
 
 class KvmAccessTest(unittest.TestCase):
     def test_embedding_emulator_requires_hardware_acceleration(self):
-        options = [line for workflow in WORKFLOWS for line in workflow.read_text().splitlines()
-                   if "emulator-options:" in line]
-        # Functional and golden jobs now use the pinned Chromium launcher;
-        # test_official_avd exercises its failing acceleration check directly.
-        self.assertEqual(len(options), 1)
-        for line in options:
-            self.assertIn("-accel on", line)
-            self.assertNotIn("-accel off", line)
+        import yaml
+        steps = yaml.safe_load(WORKFLOWS[0].read_text())["jobs"]["embedding"]["steps"]
+        native = [s for s in steps if s.get("if") == "matrix.suite == 'native'"]
+        enable = next(i for i, s in enumerate(native) if s.get("name") == "Enable KVM")
+        install = next(i for i, s in enumerate(native) if s.get("uses") == "./.github/actions/setup-official-avd")
+        run = next(i for i, s in enumerate(native) if "scripts/ci/official_avd.py run" in s.get("run", ""))
+        self.assertLess(enable, install)
+        self.assertLess(install, run)
+        self.assertEqual(native[install]["with"], {"config": "${{ steps.avd.outputs.avd_config }}",
+                                                   "version": "${{ steps.avd.outputs.avd_cipd_version }}"})
 
     def run_step(self, script, *, present=True, chmod_status=0, chmod_effect=True):
         with tempfile.TemporaryDirectory() as directory:

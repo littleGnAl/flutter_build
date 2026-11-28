@@ -399,9 +399,7 @@ class Android:
     def native_avd(self):
         config = self.config("linux_android_emulator.json", "ci/android_emulator_debug_x64")
         test = next(t for t in config["tests"] if "android_virtual_device" in t.get("contexts", []))
-        version = next(d["version"] for d in test["test_dependencies"]
-                       if d["dependency"] == "android_virtual_device")
-        return avd_configuration(version)
+        return avd_dependencies({"dependencies": test["test_dependencies"]}, config)
 
     def java(self, build=True):
         name = "ci/android_debug_unopt"
@@ -625,6 +623,7 @@ def main():
         runner.build("linux_android_emulator.json", "ci/android_emulator_debug_x64")
     elif args.command == "native":
         try:
+            runner.run(["adb", "shell", "df", "-k", "/data/local/tmp"], runner.src)
             runner.run([sys.executable, "flutter/testing/run_tests.py", "--type", "android",
                         "--android-variant", "ci/android_emulator_debug_x64"], runner.src)
         finally:
