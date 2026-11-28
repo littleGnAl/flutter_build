@@ -79,10 +79,10 @@ class AndroidConfigurationTest(unittest.TestCase):
                     calls.append(command)
                     if command[0] == root / "bin/flutter":
                         return
-                    self.assertEqual(command[0], calls[0][-1] / "example/android/gradlew")
-                    self.assertEqual(cwd, build)
+                    self.assertEqual(cwd, calls[0][-1] / "example/android")
+                    self.assertEqual(command[0], cwd / "gradlew")
                     self.assertIn("--refresh-dependencies", command)
-                    self.assertEqual(command[-1], "help")
+                    self.assertEqual(command[-1], ":app:help")
                     self.assertIn("gradlePluginPortal()", settings.read_text())
                     if len(calls) - 1 <= failures:
                         raise subprocess.CalledProcessError(9, command)

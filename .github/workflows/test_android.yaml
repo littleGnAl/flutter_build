@@ -263,7 +263,7 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ fromJSON(needs.resolve.outputs.build).include[0].jdk }}
-      - name: Resolve the target Flutter Gradle plugin dependencies
+      - name: Resolve the target Android template's Gradle plugins
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/gradle-cache
         run: python scripts/ci/android.py prepare-gradle-dependencies

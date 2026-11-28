@@ -407,12 +407,11 @@ class Android:
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
             plugin = Path(directory) / "gradle_seed"
             self.run([self.root / "bin/flutter", "create", "--template=plugin", "--platforms=android", plugin])
-            # The selected template's wrapper determines the version of `kotlin-dsl`.
-            # Configure only Flutter's Gradle plugin build before distributing its dependencies.
-            wrapper = plugin / "example/android/gradlew"
-            build = self.root / "packages/flutter_tools/gradle"
-            command = [wrapper, "--no-daemon", "--refresh-dependencies", "--console=plain",
-                       "--info", "--stacktrace", "help"]
+            # The generated app declares the Android and Kotlin plugins and
+            # includes Flutter's own Gradle build, which also resolves `kotlin-dsl`.
+            build = plugin / "example/android"
+            command = [build / "gradlew", "--no-daemon", "--refresh-dependencies", "--console=plain",
+                       "--info", "--stacktrace", ":app:help"]
             with flutter_plugin_repositories(self.root, self.outputs, self.dry_run):
                 for delay in (15, 45):
                     try:
