@@ -442,6 +442,9 @@ class Android:
         # run_java_tests selects the ref's vendored ANDROID_HOME and JAVA_HOME.
         # The runner's deprecated SDK_ROOT would conflict with that SDK in AGP.
         env.pop("ANDROID_SDK_ROOT", None)
+        # Robolectric downloads its SDK jars inside the test JVM, independently of Gradle repositories.
+        repo_option = "-Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2"
+        env["JAVA_TOOL_OPTIONS"] = f"{repo_option} {env.get('JAVA_TOOL_OPTIONS', '')}".rstrip()
         try:
             self.run([sys.executable, "flutter/testing/run_tests.py", "--type", "java",
                       "--android-variant", name], self.src, env)

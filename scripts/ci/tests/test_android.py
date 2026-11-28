@@ -323,7 +323,7 @@ Future<void> main() async {
                 import os
                 from pathlib import Path
 
-                variables = ('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME')
+                variables = ('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME', 'JAVA_TOOL_OPTIONS')
                 env = {key: os.environ[key] for key in variables if key in os.environ}
                 Path(os.environ['JAVA_TEST_CAPTURE']).write_text(json.dumps(env))
                 sdk_root = os.environ.get('ANDROID_SDK_ROOT')
@@ -337,6 +337,7 @@ Future<void> main() async {
                 with self.subTest(host_sdk_root=sdk_root), mock.patch.dict(android.os.environ, {
                     "ANDROID_HOME": "/usr/local/lib/android/sdk",
                     "JAVA_HOME": "/host/jdk25",
+                    "JAVA_TOOL_OPTIONS": "-Dexisting.option=keep",
                     "JAVA_TEST_CAPTURE": str(captured),
                     "FLUTTER_TEST_OUTPUTS_DIR": str(root / "results"),
                 }):
@@ -351,6 +352,10 @@ Future<void> main() async {
                     self.assertEqual(env["ANDROID_HOME"], str(src / "flutter/third_party/android_tools/sdk"))
                     self.assertEqual(Path(env["JAVA_HOME"]).resolve(),
                                      src / "flutter/third_party/java/openjdk")
+                    self.assertEqual(env["JAVA_TOOL_OPTIONS"].split(), [
+                        "-Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2",
+                        "-Dexisting.option=keep",
+                    ])
                     self.assertEqual(dict(android.os.environ), inherited)
                     self.assertEqual(gradle_build.read_text(), original)
 
