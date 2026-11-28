@@ -82,7 +82,7 @@ class AndroidConfigurationTest(unittest.TestCase):
                     self.assertEqual(cwd, calls[0][-1] / "example/android")
                     self.assertEqual(command[0], cwd / "gradlew")
                     self.assertIn("--refresh-dependencies", command)
-                    self.assertEqual(command[-1], ":app:help")
+                    self.assertEqual(command[-2:], [":app:checkDebugAarMetadata", ":app:checkReleaseAarMetadata"])
                     self.assertIn("gradlePluginPortal()", settings.read_text())
                     if len(calls) - 1 <= failures:
                         raise subprocess.CalledProcessError(9, command)

@@ -110,6 +110,15 @@ class SharedSetupTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.strip(), "system-ninja-1.13")
 
+    def test_android_repository_configuration_is_installed_in_the_job_cache(self):
+        environment_file = self.root / "github-env"
+        self.environment.update(GITHUB_ACTION_PATH=str(ACTION.parent), GITHUB_ENV=str(environment_file))
+        self.step("Use the Google Cloud Maven Central mirror for Android builds")
+        cache = self.root / "gradle-cache"
+        self.assertEqual(environment_file.read_text().strip(), f"GRADLE_USER_HOME={cache}")
+        self.assertEqual((cache / "init.d/android-repositories.gradle").read_bytes(),
+                         (ACTION.parent / "android-repositories.gradle").read_bytes())
+
     def test_temporary_git_repositories_can_commit_with_the_ci_identity(self):
         git = shutil.which("git")
         for name in list(self.environment):

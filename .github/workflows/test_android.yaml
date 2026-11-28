@@ -263,9 +263,7 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ fromJSON(needs.resolve.outputs.build).include[0].jdk }}
-      - name: Resolve the target Android template's Gradle plugins
-        env:
-          GRADLE_USER_HOME: ${{ runner.temp }}/gradle-cache
+      - name: Resolve the target Android template's build dependencies
         run: python scripts/ci/android.py prepare-gradle-dependencies
       - uses: actions/upload-artifact@v4
         with:
@@ -314,7 +312,6 @@ jobs:
       - name: AAR / Gradle / add-to-app compatibility against baseline artifacts
         env:
           TASK_NAME: ${{ matrix.task }}
-          GRADLE_USER_HOME: ${{ runner.temp }}/gradle-cache
         run: python scripts/ci/android.py task --name "$TASK_NAME"
       - uses: actions/upload-artifact@v4
         if: always()

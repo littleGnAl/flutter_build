@@ -411,7 +411,7 @@ class Android:
             # includes Flutter's own Gradle build, which also resolves `kotlin-dsl`.
             build = plugin / "example/android"
             command = [build / "gradlew", "--no-daemon", "--refresh-dependencies", "--console=plain",
-                       "--info", "--stacktrace", ":app:help"]
+                       "--info", "--stacktrace", ":app:checkDebugAarMetadata", ":app:checkReleaseAarMetadata"]
             with flutter_plugin_repositories(self.root, self.outputs, self.dry_run):
                 for delay in (15, 45):
                     try:
