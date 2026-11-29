@@ -1,5 +1,5 @@
-name: Inspect Android verification failure
-run-name: Inspect OpenGL ES instrumentation from run 46198122366
+name: Compare Android instrumentation rendering
+run-name: Compare graphics backends for OpenGL ES instrumentation
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
@@ -8,7 +8,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  inspect:
+  evidence:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -18,88 +18,152 @@ jobs:
           github-token: ${{ github.token }}
           name: android-golden-android_hardware_smoke_opengles_instrumented_tests-021b6d0f25d8f28117e329530bf9560d83b335dd
           path: evidence
-      - name: Compare driver and device screenshots with their trusted references
+      - name: Inspect the failed device and the matching official build
         run: |
-          if ! python3 -c 'from PIL import Image'; then
-            python3 -m pip install --target "$RUNNER_TEMP/image-libs" Pillow
-            export PYTHONPATH="$RUNNER_TEMP/image-libs"
-          fi
           python3 - <<'PY'
-          from collections import Counter
           from pathlib import Path
-          import re
-          from PIL import Image
+          import json, re, urllib.request
 
-          root = Path("evidence/golden")
-          references = sorted((root / "baseline-images").rglob("*.png"))
-          driver_outputs = {}
-          for name, dest in re.findall(r"Golden actual: (.+?\.png) -> (.+?\.png)", (root / "target.log").read_text()):
-              driver_outputs[Path(name).name] = root / "actual-images" / Path(dest).name
-          print("trusted screenshots", [p.name for p in references])
-          for ref in references:
-              native = list((root / "artifacts").rglob("test_result_images/" + ref.name))
-              driver = driver_outputs.get(ref.name)
-              if not native or not driver:
-                  print(ref.name, "native", len(native), "driver", bool(driver))
-                  continue
-              with Image.open(ref) as image:
-                  source = image.convert("RGBA")
-              for label, path in (("driver", driver), ("instrumentation", native[0])):
-                  with Image.open(path) as image:
-                      actual = image.convert("RGBA")
-                  if source.size != actual.size:
-                      print(ref.name, label, "size", source.size, actual.size)
-                      continue
-                  width, height = source.size
-                  before = list(source.getdata())
-                  after = list(actual.getdata())
-                  changed = [i for i, (a,b) in enumerate(zip(before, after)) if a != b]
-                  print(ref.name, label, source.size, "changed", len(changed), "/", len(before))
-                  if not changed:
-                      continue
-                  xs, ys = [i % width for i in changed], [i // width for i in changed]
-                  print("bounds", (min(xs), min(ys), max(xs), max(ys)), "worst channel delta", max(abs(a-b) for i in changed for a,b in zip(before[i],after[i])))
-                  print("common expected -> actual pixels", Counter((before[i],after[i]) for i in changed).most_common(12))
-                  print("columns", Counter(xs).most_common(8), "rows", Counter(ys).most_common(8))
-                  print("dominant expected", Counter(before).most_common(7), "dominant actual", Counter(after).most_common(7))
-                  for y in range(0,height,max(1,height//12)):
-                      print("row",y,"differences",sum(before[y*width+x] != after[y*width+x] for x in range(width)))
-          print("Other evidence", [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and ('logcat' in p.name or p.name=='manifest.json')][:18])
+          lines=Path("evidence/golden/logcat-live.log").read_text(errors="replace").splitlines()
+          indexes = [i for i,s in enumerate(lines) if 'Starting platformViewTextureLayerTest (attempt' in s]
+          for i in indexes[-2:]:
+              print("Android logcat at the instrumentation capture:")
+              for s in lines[max(0,i-10): i+800]:
+                  if re.search('FlutterActivityTest|NativeTextView|SurfaceTexture|SurfaceProducer|[Ee]xternal[Tt]exture|[Ii]mage[Rr]eader|[Bb]uffer[Qq]ueue|[Pp]latform[Vv]iew|EGL_BAD|golden|does not match',s):
+                      print(s[:500])
+                  if "non-retryable error" in s or "Attempt 1 failed:" in s: break
+          for p in Path("evidence/golden/avd").glob("*"):
+              if p.suffix==".json": print(p.name, p.read_text()[:650])
+              if p.name=="emulator.log":
+                  for s in p.read_text(errors='replace').splitlines():
+                      if re.search(r'(gpu|swiftshader|swangle|renderer|gles backend|qemu.*-gpu)',s,re.I) and len(s)<1300: print(s[:450])
+          req=urllib.request.Request("https://cr-buildbucket.appspot.com/prpc/buildbucket.v2.Builds/GetBuild",data=json.dumps({"id":"8664087934469320977","fields":"id,builder,steps"}).encode(),headers={"Content-Type":"application/json","Accept":"application/json"})
+          with urllib.request.urlopen(req,timeout=25) as response: steps=json.loads(response.read().decode().split("\n",1)[-1]).get("steps",[])
+          for step in steps:
+              name=step["name"]
+              if not (re.search(r'(avd|emulator|run test.dart)',name,re.I)): continue
+              names=[(log.get('name'),log.get('viewUrl')) for log in step.get('logs',[])]
+              print("LUCI step", name,step.get('status'))
+              if not (re.search(r'(start|run test.dart)',name,re.I)): continue
+              for stream,url in names:
+                  if stream!="stdout" or not url: continue
+                  try:
+                      req=urllib.request.Request(url+"?format=raw")
+                      with urllib.request.urlopen(req,timeout=20) as stream: raw=stream.read(7000000).decode(errors='replace')
+                  except Exception as err:
+                      print("LUCI stdout retrieval", str(err)[:140]); continue
+                  rows=[s for s in raw.splitlines() if re.search('gpu-mode| -gpu |swiftshader|swangle|vpython3 .*avd|graphics renderer|Starting [0-9]+ tests|Finished [0-9]+ tests|connectedDebugAndroidTest|platformViewTextureLayerTest|AVD config',s,re.I) and len(s)<1800]
+                  for s in rows[:20]+(rows[-6:] if len(rows)>20 else []): print("LUCI",s[:550])
           PY
-      - name: Locate the matching official postsubmit
-        if: always()
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [official, swiftshader]
+    env:
+      LANG: en_US.UTF-8
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-linux-disk-space
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '46198122366'
+          name: official-ci-policy-android-goldens-021b6d0f25d8f28117e329530bf9560d83b335dd
+          path: test-results
+      - uses: ./.github/actions/setup-flutter-tests
+        with:
+          flutter_repo: littleGnAl/flutter
+          flutter_sha: 021b6d0f25d8f28117e329530bf9560d83b335dd
+          engine: 'false'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25.0.2'
+      - run: flutter config --jdk-dir "$JAVA_HOME"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '46198122366'
+          name: android-app-engine-debug
+          path: engine-artifacts
+      - name: Use the failed run's source-built Android and host engines
+        run: |
+          tar -C flutter/engine/src -xzf engine-artifacts/engine-app-debug.tar.gz
+          python3 scripts/ci/android.py validate-app --modes debug
+          (cd flutter/dev/bots && ../../bin/dart pub get)
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: ./.github/actions/setup-official-avd
+        with:
+          config: android_36_google_apis_x64.textpb
+          version: build_id:8719362231152674241
+      - name: Run the same driver and device assertions three times
+        env:
+          PROBE_GPU: ${{ matrix.gpu }}
+          PYTHONPATH: scripts/ci
         run: |
           python3 - <<'PY'
-          import json
-          import urllib.request
-          builder = "Linux_android_emu android_hardware_smoke_opengles_instrumented_tests"
-          commit = "021b6d0f25d8f28117e329530bf9560d83b335dd"
-          def rpc(method, payload):
-              url = "https://cr-buildbucket.appspot.com/prpc/buildbucket.v2.Builds/" + method
-              req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json", "Accept":"application/json"})
-              with urllib.request.urlopen(req, timeout=25) as response:
-                  return json.loads(response.read().decode().split("\n",1)[-1])
-          anchor = rpc("GetBuild", {"id":"8664088265394941537","fields":"id,builder,input.gitilesCommit,tags"})
-          print("official project", anchor.get("builder"), "pin", anchor.get("input",{}).get("gitilesCommit",{}).get("id"))
-          qb = {"project": anchor["builder"]["project"], "bucket": anchor["builder"]["bucket"], "builder": builder}
-          commit_tags = [t for t in anchor.get("tags", []) if commit in t["value"]]
-          matches = []
-          for tag in commit_tags:
-              batch = rpc("SearchBuilds", {"predicate":{"builder": qb, "tags":[tag]}, "pageSize":50}).get("builds", [])
-              if batch:
-                  matches = batch
-                  break
-          if not matches:
-              batch = rpc("SearchBuilds", {"predicate":{"builder":qb,"createTime":{"startTime":"2026-11-26T06:10:00Z","endTime":"2026-11-27T00:00:00Z"}},"pageSize":300,"mask":{"fields":"id,input,tags"}}).get("builds",[])
-              print("postsubmit candidates",len(batch))
-              for b in batch:
-                  if commit in json.dumps(b.get("input",{})) or any(commit in t["value"] for t in b.get("tags",[])):
-                      matches.append(b)
-          for b in matches[:5]:
-              info=rpc("GetBuild",{"id":b["id"],"fields":"id,number,status,builder,input,steps"})
-              print("matched official",b["id"],info.get("number"),info.get("status"),info.get("input",{}).get("gitilesCommit"))
-              for step in info.get("steps",[]):
-                  if "run_test.dart" in step["name"] or "android_hardware_smoke" in step["name"]:
-                      print("official step",step["name"],step.get("status"),step.get("startTime"),step.get("endTime"),[(p.get("name"),p.get("viewUrl")) for p in step.get("logs",[])][:2])
-          if not matches: print("No pin match in the queried interval")
+          from pathlib import Path
+          import os, shutil, subprocess
+          from android import monitor_android
+          from golden import Golden, golden_inventory, maven_repository
+          from official_avd import session
+
+          suite = "android_hardware_smoke_opengles_instrumented_tests"
+          root = Path("flutter").resolve()
+          out = Path("test-results/gpu-comparison").resolve()
+          g = Golden(root, out, suite)
+          expected = "021b6d0f25d8f28117e329530bf9560d83b335dd"
+          assert g.source == g.baseline == expected
+          refdir = g.project / "test_driver"
+          refs = out / "references"
+          g.android_command("validate-app","--modes","debug")
+          g.android_command("install-flutter-wrapper","--modes","debug")
+          try:
+              with monitor_android(out), session(out/"avd", gpu_mode=None if os.environ["PROBE_GPU"]=="official" else "swiftshader"):
+                  with g.local_comparator():
+                      g.baseline_images()
+                  inventory = golden_inventory(refdir)
+                  assert any("platformViewTextureLayerTest.opengles.png" in name for name in inventory), inventory
+                  for name in inventory:
+                      destination = refs / name
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(refdir/name, destination)
+                  env = dict(os.environ, SHARD=suite, FLUTTER_GOLDEN_DRIVER_DIR=str(refdir))
+                  for key in ("UPDATE_GOLDENS","LUCI_CONTEXT","SWARMING_TASK_ID"):
+                      env.pop(key,None)
+                  env.update(maven_repository(root,Path(os.environ["RUNNER_TEMP"])/"probe-maven"))
+                  outcomes = []
+                  for i in range(1,4):
+                      print("Official instrumentation shard execution",i,flush=True)
+                      for name in inventory:
+                          destination = refdir / name
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(refs/name,destination)
+                      outputs = out / f"trial-{i}"
+                      outputs.mkdir(exist_ok=True)
+                      env["FLUTTER_GOLDEN_ACTUALS_DIR"] = str(outputs/"driver-images")
+                      with g.local_comparator(capture=True):
+                          result = g.run([root/"bin/cache/dart-sdk/bin/dart","dev/bots/test.dart"],env=env,log=f"trial-{i}/target.log",check=False)
+                      for report in g.project.rglob("reports/androidTests/connected/debug"):
+                          shutil.copytree(report,outputs/"device-report",dirs_exist_ok=True)
+                      print("Trial result", os.environ["PROBE_GPU"], i, result, flush=True)
+                      outcomes.append(result)
+                  print("All trial exit codes",os.environ["PROBE_GPU"],outcomes,flush=True)
+                  raise SystemExit(int(any(outcomes)))
+          finally:
+              g.android_command("restore-flutter-wrapper")
           PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: instrumented-gles-comparison-${{ matrix.gpu }}
+          path: test-results/gpu-comparison
+          retention-days: 3
