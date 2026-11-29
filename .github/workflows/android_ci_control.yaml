@@ -1,117 +1,105 @@
-name: Request Android verification
-run-name: Android verification request 13
+name: Inspect Android verification failure
+run-name: Inspect OpenGL ES instrumentation from run 46198122366
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
     paths: [.github/workflows/android_ci_control.yaml]
 permissions:
-  actions: write
   contents: read
+  actions: read
 jobs:
-  request:
+  inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env:
-      OPERATION: dispatch
-      TARGET_RUN_ID: '0'
+    timeout-minutes: 10
     steps:
-      - id: control
-        uses: actions/github-script@v8
+      - uses: actions/download-artifact@v4
         with:
-          script: |
-            const branch = 'littlegnal/fix-flutter-ci-bootstrap';
-            if (context.ref !== `refs/heads/${branch}`) {
-              throw new Error('Android verification control is restricted to the repair branch');
-            }
-            if (process.env.OPERATION === 'cancel') {
-              const run_id = Number(process.env.TARGET_RUN_ID);
-              if (!Number.isSafeInteger(run_id) || run_id <= 0) {
-                throw new Error('A specific Android run ID is required');
-              }
-              const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id});
-              if (run.head_branch !== branch || run.path !== '.github/workflows/test_all.yaml' ||
-                  !run.display_title.startsWith('Flutter android tests')) {
-                throw new Error('Refusing to cancel an unrelated workflow run');
-              }
-              if (run.status !== 'completed') {
-                await github.rest.actions.cancelWorkflowRun({...context.repo, run_id});
-              }
-              core.info(`Requested cancellation of Android run ${run_id}`);
-            } else if (process.env.OPERATION === 'dispatch') {
-              const requestedAt = Date.now();
-              await github.rest.actions.createWorkflowDispatch({
-                ...context.repo,
-                workflow_id: 'test_all.yaml',
-                ref: branch,
-                inputs: {test_suite: 'android', flutter_repo: 'littleGnAl/flutter', flutter_ref: 'master'}
-              });
-              core.info('Dispatched Android full verification against master');
-              const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-              let run;
-              for (let attempt = 0; attempt < 30; attempt++) {
-                try {
-                  const {data} = await github.rest.actions.listWorkflowRuns({
-                    ...context.repo, workflow_id: 'test_all.yaml', branch,
-                    event: 'workflow_dispatch', per_page: 10
-                  });
-                  run = data.workflow_runs.find(candidate =>
-                    candidate.head_sha === context.sha && candidate.head_branch === branch &&
-                    candidate.display_title.startsWith('Flutter android tests') &&
-                    Date.parse(candidate.created_at) >= requestedAt - 10000);
-                } catch (error) {
-                  core.warning(`Could not query the dispatched run: ${error.message}`);
-                }
-                if (run) break;
-                await sleep(2000);
-              }
-              if (!run) throw new Error('Could not identify the dispatched Android run');
-              core.info(`Monitoring ${run.html_url}`);
-              core.setOutput('run_id', run.id);
-              const testSteps = new Set([
-                'Java embedding tests', 'Build native tests',
-                'Run native tests on the upstream AVD configuration',
-                'Build matching Android and host engines',
-                'Run functional task with matching source engines',
-                'AAR / Gradle / add-to-app compatibility against baseline artifacts',
-                'Generate baseline and compare the target revision',
-                'Run all cases in the official Android tool partition',
-                'Run ./.github/actions/setup-official-avd'
-              ]);
-              let previousCounts;
-              while (true) {
-                try {
-                const {data: jobs} = await github.rest.actions.listJobsForWorkflowRun({
-                  ...context.repo, run_id: run.id, per_page: 100
-                });
-                const counts = {};
-                for (const job of jobs.jobs) {
-                  const key = job.conclusion || job.status;
-                  counts[key] = (counts[key] || 0) + 1;
-                }
-                const summary = JSON.stringify(counts);
-                if (summary !== previousCounts) {
-                  core.info(`Android ${run.id}: ${summary}`);
-                  previousCounts = summary;
-                }
-                const failedTest = jobs.jobs.find(job => job.runner_id &&
-                  job.steps?.some(step => testSteps.has(step.name) && step.conclusion === 'failure'));
-                const {data: state} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: run.id});
-                if (failedTest) {
-                  if (state.status !== 'completed') {
-                    await github.rest.actions.cancelWorkflowRun({...context.repo, run_id: run.id});
-                  }
-                  core.setFailed(`Android test failed: ${failedTest.name}; ${failedTest.html_url}`);
-                  return;
-                }
-                if (state.status === 'completed') {
-                  core.info(`Android run finished: ${state.conclusion}`);
-                  return;
-                }
-                } catch (error) {
-                  core.warning(`Android status query failed; retrying: ${error.message}`);
-                }
-                await sleep(30000);
-              }
-            } else {
-              throw new Error('Unsupported Android verification operation');
-            }
+          run-id: '46198122366'
+          github-token: ${{ github.token }}
+          name: android-golden-android_hardware_smoke_opengles_instrumented_tests-021b6d0f25d8f28117e329530bf9560d83b335dd
+          path: evidence
+      - name: Compare driver and device screenshots with their trusted references
+        run: |
+          if ! python3 -c 'from PIL import Image'; then
+            python3 -m pip install --target "$RUNNER_TEMP/image-libs" Pillow
+            export PYTHONPATH="$RUNNER_TEMP/image-libs"
+          fi
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import re
+          from PIL import Image
+
+          root = Path("evidence/golden")
+          references = sorted((root / "baseline-images").rglob("*.png"))
+          driver_outputs = {}
+          for name, dest in re.findall(r"Golden actual: (.+?\.png) -> (.+?\.png)", (root / "target.log").read_text()):
+              driver_outputs[Path(name).name] = root / "actual-images" / Path(dest).name
+          print("trusted screenshots", [p.name for p in references])
+          for ref in references:
+              native = list((root / "artifacts").rglob("test_result_images/" + ref.name))
+              driver = driver_outputs.get(ref.name)
+              if not native or not driver:
+                  print(ref.name, "native", len(native), "driver", bool(driver))
+                  continue
+              with Image.open(ref) as image:
+                  source = image.convert("RGBA")
+              for label, path in (("driver", driver), ("instrumentation", native[0])):
+                  with Image.open(path) as image:
+                      actual = image.convert("RGBA")
+                  if source.size != actual.size:
+                      print(ref.name, label, "size", source.size, actual.size)
+                      continue
+                  width, height = source.size
+                  before = list(source.getdata())
+                  after = list(actual.getdata())
+                  changed = [i for i, (a,b) in enumerate(zip(before, after)) if a != b]
+                  print(ref.name, label, source.size, "changed", len(changed), "/", len(before))
+                  if not changed:
+                      continue
+                  xs, ys = [i % width for i in changed], [i // width for i in changed]
+                  print("bounds", (min(xs), min(ys), max(xs), max(ys)), "worst channel delta", max(abs(a-b) for i in changed for a,b in zip(before[i],after[i])))
+                  print("common expected -> actual pixels", Counter((before[i],after[i]) for i in changed).most_common(12))
+                  print("columns", Counter(xs).most_common(8), "rows", Counter(ys).most_common(8))
+                  print("dominant expected", Counter(before).most_common(7), "dominant actual", Counter(after).most_common(7))
+                  for y in range(0,height,max(1,height//12)):
+                      print("row",y,"differences",sum(before[y*width+x] != after[y*width+x] for x in range(width)))
+          print("Other evidence", [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and ('logcat' in p.name or p.name=='manifest.json')][:18])
+          PY
+      - name: Locate the matching official postsubmit
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          builder = "Linux_android_emu android_hardware_smoke_opengles_instrumented_tests"
+          commit = "021b6d0f25d8f28117e329530bf9560d83b335dd"
+          def rpc(method, payload):
+              url = "https://cr-buildbucket.appspot.com/prpc/buildbucket.v2.Builds/" + method
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type":"application/json", "Accept":"application/json"})
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  return json.loads(response.read().decode().split("\n",1)[-1])
+          anchor = rpc("GetBuild", {"id":"8664088265394941537","fields":"id,builder,input.gitilesCommit,tags"})
+          print("official project", anchor.get("builder"), "pin", anchor.get("input",{}).get("gitilesCommit",{}).get("id"))
+          qb = {"project": anchor["builder"]["project"], "bucket": anchor["builder"]["bucket"], "builder": builder}
+          commit_tags = [t for t in anchor.get("tags", []) if commit in t["value"]]
+          matches = []
+          for tag in commit_tags:
+              batch = rpc("SearchBuilds", {"predicate":{"builder": qb, "tags":[tag]}, "pageSize":50}).get("builds", [])
+              if batch:
+                  matches = batch
+                  break
+          if not matches:
+              batch = rpc("SearchBuilds", {"predicate":{"builder":qb,"createTime":{"startTime":"2026-11-26T06:10:00Z","endTime":"2026-11-27T00:00:00Z"}},"pageSize":300,"mask":{"fields":"id,input,tags"}}).get("builds",[])
+              print("postsubmit candidates",len(batch))
+              for b in batch:
+                  if commit in json.dumps(b.get("input",{})) or any(commit in t["value"] for t in b.get("tags",[])):
+                      matches.append(b)
+          for b in matches[:5]:
+              info=rpc("GetBuild",{"id":b["id"],"fields":"id,number,status,builder,input,steps"})
+              print("matched official",b["id"],info.get("number"),info.get("status"),info.get("input",{}).get("gitilesCommit"))
+              for step in info.get("steps",[]):
+                  if "run_test.dart" in step["name"] or "android_hardware_smoke" in step["name"]:
+                      print("official step",step["name"],step.get("status"),step.get("startTime"),step.get("endTime"),[(p.get("name"),p.get("viewUrl")) for p in step.get("logs",[])][:2])
+          if not matches: print("No pin match in the queried interval")
+          PY
