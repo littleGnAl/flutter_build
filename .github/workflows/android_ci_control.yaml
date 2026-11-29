@@ -1,74 +1,144 @@
-name: Inspect official Flutter AVD setup
-run-name: Inspect LUCI Android emulator setup at 021b6d0
+name: Verify Flutter LUCI display setup
+run-name: Verify OpenGL ES with Flutter LUCI device setup
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
     paths: [.github/workflows/android_ci_control.yaml]
 permissions:
   contents: read
+  actions: read
 jobs:
-  inspect:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [luci-display]
+    env:
+      LANG: en_US.UTF-8
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
     steps:
-      - name: Read the public LUCI emulator launch and setup script
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-linux-disk-space
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '46198122366'
+          name: official-ci-policy-android-goldens-021b6d0f25d8f28117e329530bf9560d83b335dd
+          path: test-results
+      - uses: ./.github/actions/setup-flutter-tests
+        with:
+          flutter_repo: littleGnAl/flutter
+          flutter_sha: 021b6d0f25d8f28117e329530bf9560d83b335dd
+          engine: 'false'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25.0.2'
+      - run: flutter config --jdk-dir "$JAVA_HOME"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '46198122366'
+          name: android-app-engine-debug
+          path: engine-artifacts
+      - name: Use the failed run's source-built Android and host engines
+        run: |
+          tar -C flutter/engine/src -xzf engine-artifacts/engine-app-debug.tar.gz
+          python3 scripts/ci/android.py validate-app --modes debug
+          (cd flutter/dev/bots && ../../bin/dart pub get)
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: ./.github/actions/setup-official-avd
+        with:
+          config: android_36_google_apis_x64.textpb
+          version: build_id:8719362231152674241
+      - name: Read the reviewed Flutter recipe at its immutable revision
         run: |
           python3 - <<'PY'
-          import base64, json, re, urllib.request
-
-          def request(url, data=None):
-              headers={"Accept":"application/json","Content-Type":"application/json"} if data else {}
-              with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(data).encode() if data else None,headers=headers),timeout=20) as r: return r.read(8000000).decode(errors="replace")
-          def json_part(raw):
-              return json.loads(raw.split("\n",1)[-1] if raw.startswith(")]}'") else raw)
-          bb="https://cr-buildbucket.appspot.com/prpc/buildbucket.v2.Builds/GetBuild"
-          build=json_part(request(bb,{"id":"8664087934469320977","fields":"id,input,steps"}))
-          pin=None
-          for step in build["steps"]:
-              selected=any(t in step["name"].lower() for t in ("start android emulator","avd_setup.sh","bootstrap","recipe"))
-              if not selected: continue
-              print("Step",step["name"])
-              for log in step.get("logs",[]):
-                  url=log.get("viewUrl")
-                  if not url: continue
-                  try: raw=request(url+"?format=raw")
-                  except Exception: continue
-                  for line in raw.splitlines():
-                      if "flutter.googlesource.com/recipes" in line:
-                          print("recipe origin",line[:500])
-                          m=re.search(r'(?:recipes.{0,90}?)([0-9a-f]{40})',line)
-                          if m:pin=m.group(1)
-                      elif re.search(r'avd\.py|avd_setup\.sh|gpu.mode|swangle|swiftshader|skiagl|angle_indirect|adb shell|wait.for.boot|display density|hw.gpu|sufficienthwgpu|graphics adapter',line,re.I):
-                          print("LUCI",log["name"],line[:800])
-          for key,v in build.get("input",{}).get("properties",{}).items():
-              if "recipe" in key or ("recipe" in str(v) and len(str(v))<1100):
-                  print("input recipe",key,str(v)[:900])
-                  if "recipes" in str(v):
-                      m=re.search(r'[0-9a-f]{40}',str(v))
-                      if m and pin is None:pin=m.group()
-          base="https://flutter.googlesource.com/recipes/+/"+(pin or "refs/heads/main")+"/"
-          print("Looking up Flutter recipes",base)
-          def tree(obj):
-              return json_part(request(base+obj+"?format=JSON"))["entries"]
-          try:
-              dirs=tree("recipe_modules/")
-          except Exception:
-              base="https://flutter.googlesource.com/recipes/+/HEAD/"
-              dirs=tree("recipe_modules/")
-          for item in dirs:
-              if not re.search(r'avd|android',item["name"]):continue
-              directory="recipe_modules/"+item["name"]+"/"
-              for entry in tree(directory):
-                  if entry["name"]=="api.py":
-                      src=base64.b64decode(request(base+directory+"api.py?format=TEXT")).decode().splitlines()
-                      for n,s in enumerate(src):
-                          if re.search(r'avd_setup|--gpu-mode|--enable-network|--debug-tags',s):
-                              print(item["name"],n+1,"\n".join(src[max(0,n-3):n+4]))
-                  if entry["name"]=="resources":
-                      for f in tree(directory+"resources/"):
-                          if f["name"]=="avd_setup.sh":
-                              path=directory+"resources/"+f["name"]
-                              print("Script source",base+path)
-                              script=base64.b64decode(request(base+path+"?format=TEXT")).decode()
-                              print(script[:12000])
+          import base64, hashlib, json, os, urllib.request
+          from pathlib import Path
+          base="https://flutter.googlesource.com/recipes/+/"
+          with urllib.request.urlopen(base+"refs/heads/main?format=JSON",timeout=20) as r:
+              rev=json.loads(r.read().decode().split("\n",1)[-1])["commit"]
+          url=base+rev+"/recipe_modules/android_virtual_device/resources/avd_setup.sh?format=TEXT"
+          with urllib.request.urlopen(url,timeout=20) as r:
+              script=base64.b64decode(r.read())
+          digest=hashlib.sha256(script).hexdigest()
+          print("AVD setup recipe",rev,digest)
+          assert digest=="f9637cfd1d98c4427b73a0fc9e1a243a82bd037b7bfc0bd15886806c8623eae7"
+          (Path(os.environ["RUNNER_TEMP"])/"flutter-avd-setup.sh").write_bytes(script)
           PY
+      - name: Run the same driver and device assertions three times
+        env:
+          PROBE_GPU: ${{ matrix.gpu }}
+          PYTHONPATH: scripts/ci
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, shutil, subprocess
+          from android import monitor_android
+          from golden import Golden, golden_inventory, maven_repository
+          from official_avd import session
+
+          suite = "android_hardware_smoke_opengles_instrumented_tests"
+          root = Path("flutter").resolve()
+          out = Path("test-results/gpu-comparison").resolve()
+          g = Golden(root, out, suite)
+          expected = "021b6d0f25d8f28117e329530bf9560d83b335dd"
+          assert g.source == g.baseline == expected
+          refdir = g.project / "test_driver"
+          refs = out / "references"
+          g.android_command("validate-app","--modes","debug")
+          g.android_command("install-flutter-wrapper","--modes","debug")
+          try:
+              with monitor_android(out), session(out/"avd", gpu_mode=None):
+                  from official_avd import adb_executable
+                  adb = adb_executable()
+                  assert os.environ["ANDROID_SERIAL"] == "emulator-5554"
+                  g.run([adb,"shell","wm","density"],log="luci-device-setup.log")
+                  g.run(["bash",Path(os.environ["RUNNER_TEMP"])/"flutter-avd-setup.sh",adb],log="luci-device-setup.log")
+                  g.run([adb,"shell","wm","density"],log="luci-device-setup.log")
+                  with g.local_comparator():
+                      g.baseline_images()
+                  inventory = golden_inventory(refdir)
+                  assert any("platformViewTextureLayerTest.opengles.png" in name for name in inventory), inventory
+                  for name in inventory:
+                      destination = refs / name
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(refdir/name, destination)
+                  env = dict(os.environ, SHARD=suite, FLUTTER_GOLDEN_DRIVER_DIR=str(refdir))
+                  for key in ("UPDATE_GOLDENS","LUCI_CONTEXT","SWARMING_TASK_ID"):
+                      env.pop(key,None)
+                  env.update(maven_repository(root,Path(os.environ["RUNNER_TEMP"])/"probe-maven"))
+                  outcomes = []
+                  for i in range(1,4):
+                      print("Official instrumentation shard execution",i,flush=True)
+                      for name in inventory:
+                          destination = refdir / name
+                          destination.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(refs/name,destination)
+                      outputs = out / f"trial-{i}"
+                      outputs.mkdir(exist_ok=True)
+                      env["FLUTTER_GOLDEN_ACTUALS_DIR"] = str(outputs/"driver-images")
+                      with g.local_comparator(capture=True):
+                          result = g.run([root/"bin/cache/dart-sdk/bin/dart","dev/bots/test.dart"],env=env,log=f"trial-{i}/target.log",check=False)
+                      for report in g.project.rglob("reports/androidTests/connected/debug"):
+                          shutil.copytree(report,outputs/"device-report",dirs_exist_ok=True)
+                      print("Trial result", os.environ["PROBE_GPU"], i, result, flush=True)
+                      outcomes.append(result)
+                  print("All trial exit codes",os.environ["PROBE_GPU"],outcomes,flush=True)
+                  raise SystemExit(int(any(outcomes)))
+          finally:
+              g.android_command("restore-flutter-wrapper")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: instrumented-gles-comparison-${{ matrix.gpu }}
+          path: test-results/gpu-comparison
+          retention-days: 3
