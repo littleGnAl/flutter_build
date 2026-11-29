@@ -1,147 +1,138 @@
-name: Verify Android platform view capture timing
-run-name: Verify compositor capture on the original OpenGL ES shard
+name: Request Android verification
+run-name: Android verification request 14
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
     paths: [.github/workflows/android_ci_control.yaml]
 permissions:
+  actions: write
   contents: read
-  actions: read
 jobs:
-  compare:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        gpu: [host-delay-a, host-delay-b, accessibility-ready]
+  request:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.control.outputs.run_id }}
     env:
-      LANG: en_US.UTF-8
-      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
+      OPERATION: dispatch
+      TARGET_RUN_ID: '0'
     steps:
-      - uses: actions/checkout@v4
+      - id: control
+        uses: actions/github-script@v8
         with:
-          persist-credentials: false
-      - uses: ./.github/actions/free-linux-disk-space
-      - uses: actions/download-artifact@v4
+          script: |
+            const branch = 'littlegnal/fix-flutter-ci-bootstrap';
+            if (context.ref !== `refs/heads/${branch}`) {
+              throw new Error('Android verification control is restricted to the repair branch');
+            }
+            if (process.env.OPERATION === 'cancel') {
+              const run_id = Number(process.env.TARGET_RUN_ID);
+              if (!Number.isSafeInteger(run_id) || run_id <= 0) {
+                throw new Error('A specific Android run ID is required');
+              }
+              const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id});
+              if (run.head_branch !== branch || run.path !== '.github/workflows/test_all.yaml' ||
+                  !run.display_title.startsWith('Flutter android tests')) {
+                throw new Error('Refusing to cancel an unrelated workflow run');
+              }
+              if (run.status !== 'completed') {
+                await github.rest.actions.cancelWorkflowRun({...context.repo, run_id});
+              }
+              core.info(`Requested cancellation of Android run ${run_id}`);
+            } else if (process.env.OPERATION === 'dispatch') {
+              const requestedAt = Date.now();
+              await github.rest.actions.createWorkflowDispatch({
+                ...context.repo,
+                workflow_id: 'test_all.yaml',
+                ref: branch,
+                inputs: {test_suite: 'android', flutter_repo: 'littleGnAl/flutter', flutter_ref: 'master'}
+              });
+              core.info('Dispatched Android full verification against master');
+              const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+              let run;
+              for (let attempt = 0; attempt < 30; attempt++) {
+                try {
+                  const {data} = await github.rest.actions.listWorkflowRuns({
+                    ...context.repo, workflow_id: 'test_all.yaml', branch,
+                    event: 'workflow_dispatch', per_page: 10
+                  });
+                  run = data.workflow_runs.find(candidate =>
+                    candidate.head_sha === context.sha && candidate.head_branch === branch &&
+                    candidate.display_title.startsWith('Flutter android tests') &&
+                    Date.parse(candidate.created_at) >= requestedAt - 10000);
+                } catch (error) {
+                  core.warning(`Could not query the dispatched run: ${error.message}`);
+                }
+                if (run) break;
+                await sleep(2000);
+              }
+              if (!run) throw new Error('Could not identify the dispatched Android run');
+              core.info(`Monitoring ${run.html_url}`);
+              core.setOutput('run_id', run.id);
+            } else {
+              throw new Error('Unsupported Android verification operation');
+            }
+  monitor:
+    needs: request
+    if: needs.request.outputs.run_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      max-parallel: 1
+      matrix:
+        window: [1, 2]
+    env:
+      TARGET_RUN_ID: ${{ needs.request.outputs.run_id }}
+    steps:
+      - name: Watch Android test jobs
+        uses: actions/github-script@v8
         with:
-          github-token: ${{ github.token }}
-          run-id: '46198122366'
-          name: official-ci-policy-android-goldens-021b6d0f25d8f28117e329530bf9560d83b335dd
-          path: test-results
-      - uses: ./.github/actions/setup-flutter-tests
-        with:
-          flutter_repo: littleGnAl/flutter
-          flutter_sha: 021b6d0f25d8f28117e329530bf9560d83b335dd
-          engine: 'false'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '25.0.2'
-      - run: flutter config --jdk-dir "$JAVA_HOME"
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: '46198122366'
-          name: android-app-engine-debug
-          path: engine-artifacts
-      - name: Use the failed run's source-built Android and host engines
-        run: |
-          tar -C flutter/engine/src -xzf engine-artifacts/engine-app-debug.tar.gz
-          python3 scripts/ci/android.py validate-app --modes debug
-          (cd flutter/dev/bots && ../../bin/dart pub get)
-          test -c /dev/kvm
-          sudo chmod 666 /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
-      - uses: ./.github/actions/setup-official-avd
-        with:
-          config: android_36_google_apis_x64.textpb
-          version: build_id:8719362231152674241
-      - name: Verify the complete source-engine shard four times
-        env:
-          PROBE_GPU: ${{ matrix.gpu }}
-          PYTHONPATH: scripts/ci
-        run: |
-          if ! python3 -c 'from PIL import Image'; then
-            python3 -m pip install --target "$RUNNER_TEMP/image-libs" Pillow
-            export PYTHONPATH="scripts/ci:$RUNNER_TEMP/image-libs"
-          fi
-          python3 - <<'PY'
-          from pathlib import Path
-          import os, shutil, subprocess
-          from android import monitor_android
-          from golden import Golden, golden_inventory, maven_repository
-          from official_avd import session
-
-          suite = "android_hardware_smoke_opengles_instrumented_tests"
-          root = Path("flutter").resolve()
-          out = Path("test-results/gpu-comparison").resolve()
-          g = Golden(root, out, suite)
-          expected = "021b6d0f25d8f28117e329530bf9560d83b335dd"
-          assert g.source == g.baseline == expected
-          refdir = g.project / "test_driver"
-          refs = out / "references"
-          fixture = g.project/"android/app/src/androidTest/java/com/example/android_hardware_smoke_test/FlutterActivityTest.kt"
-          official = fixture.read_text()
-          capture = "}, SCREENSHOT_CAPTURE_DELAY_MS, TimeUnit.MILLISECONDS)"
-          assert official.count(capture)==1 and "private const val SCREENSHOT_CAPTURE_DELAY_MS = 200L" in official
-          if os.environ["PROBE_GPU"].startswith("host-delay"):
-              driver = (root/"dev/tools/android_driver_extensions/lib/src/backend/android/driver.dart").read_text()
-              assert "await _waitFor2s();" in driver and "Duration(seconds: 2)" in driver
-              replacement = "}, if (testName == Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST) 2000L else SCREENSHOT_CAPTURE_DELAY_MS, TimeUnit.MILLISECONDS)"
-              adapted = official.replace(capture, replacement)
-          else:
-              hook = "val future = CompletableFuture<String>()"
-              assert official.count(hook)==1
-              adapted = official.replace(hook,hook+"\n        if (testName == Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST) {\n            InstrumentationRegistry.getInstrumentation().uiAutomation\n            InstrumentationRegistry.getInstrumentation().waitForIdleSync()\n        }")
-          fixture.write_text(adapted)
-          g.android_command("validate-app","--modes","debug")
-          g.android_command("install-flutter-wrapper","--modes","debug")
-          try:
-              with monitor_android(out), session(out/"avd"):
-                  with g.local_comparator():
-                      g.baseline_images()
-                  inventory = golden_inventory(refdir)
-                  assert any("platformViewTextureLayerTest.opengles.png" in name for name in inventory), inventory
-                  from PIL import Image
-                  reference = next(refdir.rglob("platformViewTextureLayerTest.opengles.png"))
-                  image = Image.open(reference).convert("RGBA")
-                  blue = sum(count for count, color in image.getcolors(image.width*image.height) if color==(100,200,255,255))
-                  print("Trusted TLHC reference",image.size,"native blue pixels",blue,flush=True)
-                  assert blue > image.width*image.height/2
-                  for name in inventory:
-                      destination = refs / name
-                      destination.parent.mkdir(parents=True, exist_ok=True)
-                      shutil.copy2(refdir/name, destination)
-                  env = dict(os.environ, SHARD=suite, FLUTTER_GOLDEN_DRIVER_DIR=str(refdir))
-                  for key in ("UPDATE_GOLDENS","LUCI_CONTEXT","SWARMING_TASK_ID"):
-                      env.pop(key,None)
-                  env.update(maven_repository(root,Path(os.environ["RUNNER_TEMP"])/"probe-maven"))
-                  outcomes = []
-                  for i in range(1,5):
-                      print("Official instrumentation shard execution",i,flush=True)
-                      for name in inventory:
-                          destination = refdir / name
-                          destination.parent.mkdir(parents=True, exist_ok=True)
-                          shutil.copy2(refs/name,destination)
-                      outputs = out / f"trial-{i}"
-                      outputs.mkdir(exist_ok=True)
-                      env["FLUTTER_GOLDEN_ACTUALS_DIR"] = str(outputs/"driver-images")
-                      with g.local_comparator(capture=True):
-                          result = g.run([root/"bin/cache/dart-sdk/bin/dart","dev/bots/test.dart"],env=env,log=f"trial-{i}/target.log",check=False)
-                      for report in g.project.rglob("reports/androidTests/connected/debug"):
-                          shutil.copytree(report,outputs/"device-report",dirs_exist_ok=True)
-                      print("Trial result", os.environ["PROBE_GPU"], i, result, flush=True)
-                      outcomes.append(result)
-                  print("All trial exit codes",os.environ["PROBE_GPU"],outcomes,flush=True)
-                  raise SystemExit(int(any(outcomes)))
-          finally:
-              fixture.write_text(official)
-              g.android_command("restore-flutter-wrapper")
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: instrumented-gles-comparison-${{ matrix.gpu }}
-          path: test-results/gpu-comparison
-          retention-days: 3
+          script: |
+            const run_id = Number(process.env.TARGET_RUN_ID);
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const testSteps = new Set([
+              'Java embedding tests', 'Build native tests', 'Run native tests on the upstream AVD configuration',
+              'Build matching Android and host engines', 'Run functional task with matching source engines',
+              'AAR / Gradle / add-to-app compatibility against baseline artifacts',
+              'Generate baseline and compare the target revision', 'Run all cases in the official Android tool partition'
+            ]);
+            const deadline = Date.now() + 340 * 60_000;
+            let previousCounts;
+            while (Date.now() < deadline) {
+              try {
+                const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id});
+                if (run.head_sha !== context.sha || run.head_branch !== 'littlegnal/fix-flutter-ci-bootstrap' ||
+                    run.path !== '.github/workflows/test_all.yaml' || !run.display_title.startsWith('Flutter android tests')) {
+                  core.setFailed('Unexpected workflow identity');
+                  return;
+                }
+                const {data} = await github.rest.actions.listJobsForWorkflowRun({...context.repo, run_id, per_page: 100});
+                const counts = {};
+                for (const job of data.jobs) {
+                  const key = job.conclusion || job.status;
+                  counts[key] = (counts[key] || 0) + 1;
+                }
+                const summary = JSON.stringify(counts);
+                if (summary !== previousCounts) {
+                  core.info(`Android ${run_id}: ${summary}`);
+                  previousCounts = summary;
+                }
+                const failed = data.jobs.find(job => job.runner_id &&
+                  job.steps?.some(step => testSteps.has(step.name) && step.conclusion === 'failure'));
+                if (failed) {
+                  if (run.status !== 'completed') {
+                    await github.rest.actions.cancelWorkflowRun({...context.repo, run_id});
+                  }
+                  core.setFailed(`Android test failed: ${failed.name}; ${failed.html_url}`);
+                  return;
+                }
+                if (run.status === 'completed') {
+                  core.info(`Android finished: ${run.conclusion}`);
+                  return;
+                }
+              } catch (error) {
+                core.warning(`Android status query failed; retrying: ${error.message}`);
+              }
+              await sleep(30000);
+            }
+            core.info('Monitoring window finished; the Android workflow continues.');

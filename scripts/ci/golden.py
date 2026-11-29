@@ -2,7 +2,7 @@
 """Compare Android screenshots with a separately built official merge-base."""
 from __future__ import annotations
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import difflib
 import hashlib
 import json
@@ -153,6 +153,17 @@ class Golden:
         self.run([sys.executable, self.android, "--flutter-root", self.root, *arguments])
 
     @contextmanager
+    def temporary_patch(self, file, original, patched, artifact):
+        relative = str(file.relative_to(self.root))
+        (self.outputs / artifact).write_text("".join(difflib.unified_diff(
+            original.splitlines(keepends=True), patched.splitlines(keepends=True),
+            fromfile=relative, tofile=relative)))
+        try:
+            file.write_text(patched)
+            yield
+        finally:
+            file.write_text(original)
+
     def local_comparator(self, *, capture=False):
         comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
         original = comparator.read_text()
@@ -164,14 +175,32 @@ class Golden:
         if capture:
             patched = capture_actuals(patched)
         patch = "capture-actuals.patch" if capture else "baseline-comparator.patch"
-        (self.outputs / patch).write_text("".join(difflib.unified_diff(
-            original.splitlines(keepends=True), patched.splitlines(keepends=True),
-            fromfile=str(comparator.relative_to(self.root)), tofile=str(comparator.relative_to(self.root)))))
-        try:
-            comparator.write_text(patched)
-            yield
-        finally:
-            comparator.write_text(original)
+        return self.temporary_patch(comparator, original, patched, patch)
+
+    def instrumented_texture_capture(self):
+        if self.suite != "android_hardware_smoke_opengles_instrumented_tests":
+            return nullcontext()
+        fixture = (self.project / "android/app/src/androidTest/java/com/example/"
+                   "android_hardware_smoke_test/FlutterActivityTest.kt")
+        driver = self.root / "dev/tools/android_driver_extensions/lib/src/backend/android/driver.dart"
+        if not fixture.is_file() or not driver.is_file():
+            return nullcontext()
+        original = fixture.read_text()
+        host = driver.read_text()
+        schedule = "}, SCREENSHOT_CAPTURE_DELAY_MS, TimeUnit.MILLISECONDS)"
+        texture = "Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST"
+        # This fixture captures the native texture after 200 ms. On a hosted AVD
+        # the visible frame can still contain only the Flutter overlay. Match
+        # the host driver's settling time before the first pixel comparison.
+        if (original.count(schedule) != 1 or f"templateTest({texture})" not in original
+                or "private const val SCREENSHOT_CAPTURE_DELAY_MS = 200L" not in original
+                or "await _waitFor2s();\n    return _AdbScreencap" not in host
+                or "Duration(seconds: 2)" not in host):
+            return nullcontext()
+        delay = f"if (testName == {texture}) 2000L else SCREENSHOT_CAPTURE_DELAY_MS"
+        patched = original.replace(schedule, f"}}, {delay}, TimeUnit.MILLISECONDS)")
+        print("Using the host driver's 2 s screenshot delay for the OpenGL ES texture-layer test", flush=True)
+        return self.temporary_patch(fixture, original, patched, "instrumentation-capture.patch")
 
     def checkout(self, revision):
         # Only operate in the dedicated checkout created by setup-flutter-tests.
@@ -264,7 +293,7 @@ class Golden:
                 # Direct Gradle calls must also select the source Engine.
                 maven = Path(os.environ.get("RUNNER_TEMP", str(self.outputs))) / ("golden-maven-" + self.suite)
                 env.update(maven_repository(self.root, maven))
-            with self.local_comparator(capture=True):
+            with self.local_comparator(capture=True), self.instrumented_texture_capture():
                 statuses["compare"] = self.run(
                     [self.root / "bin/cache/dart-sdk/bin/dart", "dev/bots/test.dart"],
                     env=env, log="target.log", check=False,

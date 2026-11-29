@@ -256,6 +256,40 @@ class GoldenComparisonTest(unittest.TestCase):
                     raise RuntimeError("test failed")
             self.assertEqual(comparator.read_bytes(), original)
 
+    def test_device_texture_capture_only_adapts_the_known_gles_fixture(self):
+        suite = "android_hardware_smoke_opengles_instrumented_tests"
+        runner = golden.Golden(self.root, self.outputs, suite)
+        fixture = (runner.project / "android/app/src/androidTest/java/com/example/"
+                   "android_hardware_smoke_test/FlutterActivityTest.kt")
+        fixture.parent.mkdir(parents=True)
+        driver = self.root / "dev/tools/android_driver_extensions/lib/src/backend/android/driver.dart"
+        driver.parent.mkdir(parents=True)
+        host = ("await Future<void>.delayed(const Duration(seconds: 2));\n"
+                "    await _waitFor2s();\n    return _AdbScreencap(await _adb.screencap(), _tmpDir);\n")
+        device = ("private const val SCREENSHOT_CAPTURE_DELAY_MS = 200L\n"
+                  "templateTest(Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST)\n"
+                  "}, SCREENSHOT_CAPTURE_DELAY_MS, TimeUnit.MILLISECONDS)\n"
+                  'assertEquals("Comparison Success", reply)\n')
+        delay = "if (testName == Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST) 2000L else SCREENSHOT_CAPTURE_DELAY_MS"
+        for shard, device_source, host_source, applies in (
+            (suite, device, host, True),
+            (suite.replace("opengles", "vulkan"), device, host, False),
+            (suite, device.replace("200L", "800L"), host, False),
+            (suite, device, host.replace("_waitFor2s", "_waitForPresentation"), False),
+        ):
+            with self.subTest(shard=shard, applies=applies):
+                runner.suite = shard
+                fixture.write_text(device_source)
+                driver.write_text(host_source)
+                expected = device_source
+                if applies:
+                    expected = expected.replace("}, SCREENSHOT_CAPTURE_DELAY_MS", "}, " + delay)
+                with self.assertRaisesRegex(RuntimeError, "pixel mismatch"):
+                    with runner.instrumented_texture_capture():
+                        self.assertEqual(fixture.read_text(), expected)
+                        raise RuntimeError("pixel mismatch")
+                self.assertEqual(fixture.read_text(), device_source)
+
     def test_missing_reference_images_fails_instead_of_passing_empty_suite(self):
         self.runner.baseline_images = lambda: None
         with self.assertRaisesRegex(ValueError, "no reference screenshots"):
