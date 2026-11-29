@@ -289,7 +289,7 @@ Future<void> main() async {
             self.assertEqual(result.exception.returncode, 7)
             self.assertIn("failure-detail", (root / "results/android-run.log").read_text())
 
-    def test_java_entrypoint_does_not_inherit_a_conflicting_host_sdk_root(self):
+    def test_java_entrypoint_uses_its_own_sdk_and_gradle_home(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             src = root / "engine/src"
@@ -321,10 +321,14 @@ Future<void> main() async {
             gradle.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''
                 import json
                 import os
+                import sys
                 from pathlib import Path
 
                 variables = ('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'JAVA_HOME', 'JAVA_TOOL_OPTIONS')
                 env = {key: os.environ[key] for key in variables if key in os.environ}
+                home_arg = next(arg for arg in sys.argv if arg.startswith('--gradle-user-home='))
+                init_dir = Path(home_arg.split('=', 1)[1]) / 'init.d'
+                env['init_scripts'] = [p.read_text() for p in init_dir.glob('flutter-ci-*.init.gradle')]
                 Path(os.environ['JAVA_TEST_CAPTURE']).write_text(json.dumps(env))
                 sdk_root = os.environ.get('ANDROID_SDK_ROOT')
                 if sdk_root and sdk_root != os.environ['ANDROID_HOME']:
@@ -333,6 +337,12 @@ Future<void> main() async {
             '''))
             gradle.chmod(0o755)
             captured = root / "gradle-env.json"
+            init_dir = src / "out/ci/android_debug_unopt/robolectric_tests/.gradle/init.d"
+            init_dir.mkdir(parents=True)
+            existing = init_dir / "custom.init.gradle"
+            existing.write_text("// existing configuration")
+            policy = (Path(__file__).resolve().parents[3]
+                      / ".github/actions/setup-flutter-tests/android-repositories.gradle")
             for sdk_root in ("/usr/local/lib/android/sdk", None):
                 with self.subTest(host_sdk_root=sdk_root), mock.patch.dict(android.os.environ, {
                     "ANDROID_HOME": "/usr/local/lib/android/sdk",
@@ -356,6 +366,9 @@ Future<void> main() async {
                         "-Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2",
                         "-Dexisting.option=keep",
                     ])
+                    self.assertEqual(env["init_scripts"], [policy.read_text()])
+                    self.assertEqual(list(init_dir.iterdir()), [existing])
+                    self.assertEqual(existing.read_text(), "// existing configuration")
                     self.assertEqual(dict(android.os.environ), inherited)
                     self.assertEqual(gradle_build.read_text(), original)
 

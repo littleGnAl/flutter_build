@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import difflib
 import json
@@ -433,11 +433,6 @@ class Android:
             "maxParallelForks availableProcessors", "maxParallelForks 1")
         if patched == original:
             raise ValueError("Upstream Java memory settings changed; update explicit runner limits")
-        if not self.dry_run:
-            self.outputs.mkdir(parents=True, exist_ok=True)
-            (self.outputs / "java-build.gradle.original").write_text(original)
-            (self.outputs / "java-build.gradle.runner").write_text(patched)
-            gradle.write_text(patched)
         env = dict(os.environ)
         # run_java_tests selects the ref's vendored ANDROID_HOME and JAVA_HOME.
         # The runner's deprecated SDK_ROOT would conflict with that SDK in AGP.
@@ -445,12 +440,25 @@ class Android:
         # Robolectric downloads its SDK jars inside the test JVM, independently of Gradle repositories.
         repo_option = "-Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2"
         env["JAVA_TOOL_OPTIONS"] = f"{repo_option} {env.get('JAVA_TOOL_OPTIONS', '')}".rstrip()
-        try:
+        with ExitStack() as cleanup:
+            if not self.dry_run:
+                self.outputs.mkdir(parents=True, exist_ok=True)
+                (self.outputs / "java-build.gradle.original").write_text(original)
+                (self.outputs / "java-build.gradle.runner").write_text(patched)
+                cleanup.callback(gradle.write_text, original)
+                gradle.write_text(patched)
+                # run_java_tests passes this private --gradle-user-home, so it
+                # does not load the mirror from the workflow's GRADLE_USER_HOME.
+                init_dir = self.src / "out" / name / "robolectric_tests/.gradle/init.d"
+                init_dir.mkdir(parents=True, exist_ok=True)
+                policy = (Path(__file__).resolve().parents[2]
+                          / ".github/actions/setup-flutter-tests/android-repositories.gradle")
+                with tempfile.NamedTemporaryFile(dir=init_dir, prefix="flutter-ci-",
+                                                 suffix=".init.gradle", delete=False) as script:
+                    cleanup.callback(Path(script.name).unlink, missing_ok=True)
+                    script.write(policy.read_bytes())
             self.run([sys.executable, "flutter/testing/run_tests.py", "--type", "java",
                       "--android-variant", name], self.src, env)
-        finally:
-            if not self.dry_run:
-                gradle.write_text(original)
 
     def task(self, name, modes):
         if name not in BUILD_TASKS and name not in EMULATOR_MODES:
