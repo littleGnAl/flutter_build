@@ -51,15 +51,7 @@ def emit(values):
                     output.write(f"{key}={value}\n")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--results", required=True, type=Path)
-    args = parser.parse_args()
-    root = args.root.resolve()
-    results = args.results.resolve()
-    results.mkdir(parents=True, exist_ok=True)
-    source_sha = git(root, "rev-parse", "HEAD")
+def official_baseline(root, source_sha, pinned=""):
     remotes = git(root, "remote").splitlines()
     if "upstream" in remotes:
         git(root, "remote", "set-url", "upstream", "https://github.com/flutter/flutter.git")
@@ -72,7 +64,27 @@ def main():
          "+refs/heads/master:refs/remotes/upstream/master",
          "+refs/tags/*:refs/tags/*"], check=True,
     )
-    baseline = git(root, "merge-base", source_sha, "upstream/master")
+    if pinned:
+        if len(pinned) != 40 or any(c not in "0123456789abcdef" for c in pinned):
+            raise ValueError(f"Invalid pinned golden baseline: {pinned!r}")
+        for revision in (source_sha, "upstream/master"):
+            subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", pinned, revision],
+                           check=True)
+        return pinned
+    return git(root, "merge-base", source_sha, "upstream/master")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--results", required=True, type=Path)
+    parser.add_argument("--baseline", default="")
+    args = parser.parse_args()
+    root = args.root.resolve()
+    results = args.results.resolve()
+    results.mkdir(parents=True, exist_ok=True)
+    source_sha = git(root, "rev-parse", "HEAD")
+    baseline = official_baseline(root, source_sha, args.baseline)
     engine = baseline_engine(root, baseline)
     if len(engine) != 40 or any(c not in "0123456789abcdef" for c in engine):
         raise ValueError(f"Invalid official bootstrap Engine hash: {engine!r}")

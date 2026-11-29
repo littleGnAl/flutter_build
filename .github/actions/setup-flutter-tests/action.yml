@@ -7,6 +7,9 @@ inputs:
   flutter_sha:
     description: Resolved Flutter commit SHA
     required: true
+  baseline_sha:
+    description: Official merge base already selected for a golden comparison
+    default: ''
   engine:
     description: Sync the Engine dependencies for source builds
     default: 'false'
@@ -38,7 +41,9 @@ runs:
     - name: Select a public bootstrap Engine
       id: baseline
       shell: bash
-      run: python3 scripts/ci/prepare_checkout.py --root flutter --results test-results
+      env:
+        PINNED_BASELINE: ${{ inputs.baseline_sha }}
+      run: python3 scripts/ci/prepare_checkout.py --root flutter --results test-results --baseline "$PINNED_BASELINE"
     - name: Install Linux test libraries
       if: runner.os == 'Linux'
       shell: bash

@@ -15,6 +15,10 @@ on:
         required: true
   workflow_call:
     inputs:
+      suites:
+        description: Select standard Android tests, goldens, or all of them
+        type: string
+        default: standard
       ci_policy_artifact:
         description: Pinned official CI policy from the calling workflow
         type: string
@@ -44,6 +48,13 @@ jobs:
       has-build: ${{ steps.plan.outputs.has-build }}
       has-emulator: ${{ steps.plan.outputs.has-emulator }}
       has-embedding: ${{ steps.plan.outputs.has-embedding }}
+      goldens: ${{ steps.goldens.outputs.matrix }}
+      has-goldens: ${{ steps.goldens.outputs.has-tests }}
+      debug: ${{ steps.engines.outputs.debug }}
+      aot: ${{ steps.engines.outputs.aot }}
+      baseline: ${{ steps.engines.outputs.baseline }}
+      baseline-debug: ${{ steps.engines.outputs.baseline-debug }}
+      target-debug: ${{ steps.engines.outputs.target-debug }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-ci-python
@@ -57,17 +68,35 @@ jobs:
           repository: ${{ inputs.flutter_repo }}
           ref: ${{ steps.resolve.outputs.sha }}
           path: flutter
+          fetch-depth: ${{ (inputs.suites == 'all' || inputs.suites == 'goldens') && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/setup-official-ci
         with:
           policy-artifact: ${{ inputs.ci_policy_artifact }}
           artifact-name: official-ci-policy-android-${{ steps.resolve.outputs.sha }}
       - id: plan
+        if: inputs.suites != 'goldens'
         env:
           FLUTTER_RESOLVED_SHA: ${{ steps.resolve.outputs.sha }}
         run: python scripts/ci/android.py --flutter-root flutter plan
+      - id: goldens
+        if: inputs.suites == 'all' || inputs.suites == 'goldens'
+        run: python3 scripts/ci/golden.py --plan --flutter-root flutter >> "$GITHUB_OUTPUT"
+      - id: engines
+        if: steps.plan.outputs.has-emulator == 'true' || steps.goldens.outputs.has-tests == 'true'
+        env:
+          EMULATORS: ${{ steps.plan.outputs.has-emulator || 'false' }}
+          GOLDENS: ${{ steps.goldens.outputs.has-tests || 'false' }}
+        run: python3 scripts/ci/android.py --flutter-root flutter plan-app-engines --emulators "$EMULATORS" --goldens "$GOLDENS" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.goldens.outcome == 'success'
+        with:
+          name: android-golden-plan-${{ steps.resolve.outputs.sha }}
+          path: test-results/golden/plan.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Record selected-ref Android coverage
-        if: always()
+        if: always() && inputs.suites != 'goldens'
         uses: actions/upload-artifact@v4
         with:
           name: android-coverage-plan
@@ -131,52 +160,36 @@ jobs:
           path: test-results
           retention-days: 14
 
-  app-engine:
+  app-engine-debug:
+    name: Debug engine (${{ matrix.sha }})
     needs: resolve
-    if: needs.resolve.outputs.has-emulator == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    if: needs.resolve.outputs.has-emulator == 'true' || needs.resolve.outputs.has-goldens == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        mode: [debug, profile, release]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/free-linux-disk-space
-      - uses: actions/download-artifact@v4
-        with:
-          name: official-ci-policy-android-${{ needs.resolve.outputs.sha }}
-          path: test-results/
-      - uses: ./.github/actions/setup-flutter-tests
-        with:
-          flutter_repo: ${{ inputs.flutter_repo }}
-          flutter_sha: ${{ needs.resolve.outputs.sha }}
-          engine: 'true'
-      - name: Build matching Android and host engines
-        env:
-          MODE: ${{ matrix.mode }}
-        run: python scripts/ci/android.py build-app --mode "$MODE"
-      - name: Package self-contained runtime outputs
-        env:
-          MODE: ${{ matrix.mode }}
-        run: |
-          python scripts/ci/android.py validate-app --modes "$MODE"
-          tar --dereference -C flutter/engine/src --exclude='*/obj' --exclude='*/.ninja_deps' --exclude='*/.ninja_log' -czf "engine-app-$MODE.tar.gz" "out/ci/android_${MODE}_x64" "out/ci/host_${MODE}_test"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-app-engine-${{ matrix.mode }}
-          path: engine-app-${{ matrix.mode }}.tar.gz
-          compression-level: 0
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-app-build-${{ matrix.mode }}-logs
-          path: test-results
-          retention-days: 14
+      matrix: ${{ fromJSON(needs.resolve.outputs.debug) }}
+    uses: ./.github/workflows/build_android_app_engine.yaml
+    with:
+      flutter_repo: ${{ matrix.sha == needs.resolve.outputs.sha && inputs.flutter_repo || 'flutter/flutter' }}
+      sha: ${{ matrix.sha }}
+      mode: ${{ matrix.mode }}
+      artifact: ${{ matrix.artifact }}
+
+  app-engine-aot:
+    name: AOT engine (${{ matrix.mode }})
+    needs: resolve
+    if: needs.resolve.outputs.has-emulator == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.aot) }}
+    uses: ./.github/workflows/build_android_app_engine.yaml
+    with:
+      flutter_repo: ${{ inputs.flutter_repo }}
+      sha: ${{ matrix.sha }}
+      mode: ${{ matrix.mode }}
+      artifact: ${{ matrix.artifact }}
 
   emulator:
-    needs: [resolve, app-engine]
+    needs: [resolve, app-engine-debug, app-engine-aot]
     if: needs.resolve.outputs.has-emulator == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -203,12 +216,12 @@ jobs:
         run: flutter config --jdk-dir "$JAVA_HOME"
       - uses: actions/download-artifact@v4
         with:
-          pattern: android-app-engine-*
+          pattern: android-app-engine-${{ needs.resolve.outputs.sha }}-*
           merge-multiple: true
           path: engine-artifacts
       - name: Restore source-built engines
         run: |
-          for archive in engine-artifacts/engine-app-*.tar.gz; do
+          for archive in engine-artifacts/android-app-engine-*.tar.gz; do
             tar -C flutter/engine/src -xzf "$archive"
           done
           python scripts/ci/android.py validate-app --modes debug,profile,release
@@ -318,4 +331,73 @@ jobs:
         with:
           name: android-build-${{ matrix.task }}
           path: test-results
+          retention-days: 14
+
+  golden:
+    needs: [resolve, app-engine-debug]
+    if: needs.resolve.outputs.has-goldens == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.resolve.outputs.goldens) }}
+    env:
+      LANG: en_US.UTF-8
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Free space for the AVD and debug engines
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc
+          df -h .
+      - name: Enable and verify KVM access
+        run: |
+          set -euxo pipefail
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: official-ci-policy-android-${{ needs.resolve.outputs.sha }}
+          path: test-results/
+      - uses: ./.github/actions/setup-flutter-tests
+        with:
+          flutter_repo: ${{ inputs.flutter_repo }}
+          flutter_sha: ${{ needs.resolve.outputs.sha }}
+          baseline_sha: ${{ needs.resolve.outputs.baseline }}
+      - name: Download target debug engine
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.resolve.outputs.target-debug }}
+          path: engine-artifacts
+      - name: Download distinct baseline debug engine
+        if: needs.resolve.outputs.baseline-debug != needs.resolve.outputs.target-debug
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.resolve.outputs.baseline-debug }}
+          path: engine-artifacts
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.jdk }}
+      - name: Select the official task's JDK
+        run: flutter config --jdk-dir "$JAVA_HOME"
+      - uses: ./.github/actions/setup-official-avd
+        with:
+          config: ${{ matrix.avd_config }}
+          version: ${{ matrix.avd_cipd_version }}
+      - name: Generate baseline and compare the target revision
+        env:
+          GOLDEN_SUITE: ${{ matrix.suite }}
+        run: python3 scripts/ci/golden.py --suite "$GOLDEN_SUITE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-golden-${{ matrix.suite }}-${{ needs.resolve.outputs.sha }}
+          path: test-results
+          if-no-files-found: error
           retention-days: 14

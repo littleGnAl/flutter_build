@@ -31,95 +31,11 @@ on:
 permissions:
   contents: read
 jobs:
-  resolve:
-    runs-on: ubuntu-22.04
-    outputs:
-      sha: ${{ steps.ref.outputs.sha }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      has-tests: ${{ steps.plan.outputs.has-tests }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - id: ref
-        env:
-          FLUTTER_REPO_INPUT: ${{ inputs.flutter_repo }}
-          FLUTTER_REF_INPUT: ${{ inputs.resolved_sha || inputs.flutter_ref }}
-        run: python3 scripts/ci/resolve_ref.py --repo "$FLUTTER_REPO_INPUT" --ref "$FLUTTER_REF_INPUT"
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.flutter_repo }}
-          ref: ${{ steps.ref.outputs.sha }}
-          path: flutter
-          persist-credentials: false
-      - uses: ./.github/actions/setup-ci-python
-      - uses: ./.github/actions/setup-official-ci
-        with:
-          policy-artifact: ${{ inputs.ci_policy_artifact }}
-          artifact-name: official-ci-policy-android-goldens-${{ steps.ref.outputs.sha }}
-      - id: plan
-        run: python3 scripts/ci/golden.py --plan --flutter-root flutter >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-golden-plan-${{ steps.ref.outputs.sha }}
-          path: test-results/golden/plan.json
-          if-no-files-found: warn
-          retention-days: 14
-  golden:
-    needs: resolve
-    if: needs.resolve.outputs.has-tests == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
-    env:
-      LANG: en_US.UTF-8
-      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Free space for two Engine revisions
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc
-          df -h .
-      - name: Enable and verify KVM access
-        run: |
-          set -euxo pipefail
-          test -c /dev/kvm
-          sudo chmod 666 /dev/kvm
-          test -r /dev/kvm
-          test -w /dev/kvm
-      - uses: actions/download-artifact@v4
-        with:
-          name: official-ci-policy-android-goldens-${{ needs.resolve.outputs.sha }}
-          path: test-results/
-      - uses: ./.github/actions/setup-flutter-tests
-        with:
-          flutter_repo: ${{ inputs.flutter_repo }}
-          flutter_sha: ${{ needs.resolve.outputs.sha }}
-          engine: 'true'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.jdk }}
-      - name: Select the official task's JDK
-        run: flutter config --jdk-dir "$JAVA_HOME"
-      - uses: ./.github/actions/setup-official-avd
-        with:
-          config: ${{ matrix.avd_config }}
-          version: ${{ matrix.avd_cipd_version }}
-      - name: Generate baseline and compare the target revision
-        env:
-          GOLDEN_SUITE: ${{ matrix.suite }}
-        run: python3 scripts/ci/golden.py --suite "$GOLDEN_SUITE"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-golden-${{ matrix.suite }}-${{ needs.resolve.outputs.sha }}
-          path: test-results
-          if-no-files-found: error
-          retention-days: 14
+  goldens:
+    uses: ./.github/workflows/test_android.yaml
+    with:
+      suites: goldens
+      flutter_repo: ${{ inputs.flutter_repo }}
+      flutter_ref: ${{ inputs.flutter_ref }}
+      resolved_sha: ${{ inputs.resolved_sha }}
+      ci_policy_artifact: ${{ inputs.ci_policy_artifact }}

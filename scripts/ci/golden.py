@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Android screenshots with a separately built official merge-base."""
+"""Compare target Android screenshots with an independent capture at the official merge base."""
 from __future__ import annotations
 import argparse
 from contextlib import contextmanager, ExitStack, nullcontext
@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 SUITES = (
@@ -120,7 +121,7 @@ def maven_repository(root, destination):
 
 
 class Golden:
-    def __init__(self, root, outputs, suite):
+    def __init__(self, root, outputs, suite, engine_artifacts=Path("engine-artifacts")):
         self.root, self.outputs, self.suite = root.resolve(), outputs.resolve(), suite
         self.outputs.mkdir(parents=True, exist_ok=True)
         self.android = Path(__file__).with_name("android.py").resolve()
@@ -129,6 +130,8 @@ class Golden:
         self.project = self.root / "dev/integration_tests" / project
         self.source = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         self.baseline = os.environ["FLUTTER_BASELINE_SHA"]
+        self.engine_artifacts = engine_artifacts.resolve()
+        self.installed_engine = None
 
     def run(self, command, *, cwd=None, env=None, log="run.log", check=True):
         command = list(map(str, command))
@@ -136,15 +139,15 @@ class Golden:
         with (self.outputs / log).open("a") as output:
             output.write("$ " + shlex.join(command) + "\n")
             output.flush()
-            process = subprocess.Popen(command, cwd=cwd or self.root, env=env,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, errors="replace")
-            assert process.stdout is not None
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                output.write(line)
-                output.flush()
-            result = process.wait()
+            with subprocess.Popen(command, cwd=cwd or self.root, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="replace") as process:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    output.write(line)
+                    output.flush()
+                result = process.wait()
         if result and check:
             raise subprocess.CalledProcessError(result, command)
         return result
@@ -202,6 +205,44 @@ class Golden:
         print("Using the host driver's 2 s screenshot delay for the OpenGL ES texture-layer test", flush=True)
         return self.temporary_patch(fixture, original, patched, "instrumentation-capture.patch")
 
+    def restore_debug_engine(self):
+        from android import Android, app_artifact_name
+        runner = Android(self.root)
+        name = app_artifact_name(runner.app_recipe("debug"))
+        if name == self.installed_engine:
+            runner.validate_app(["debug"])
+            print(f"Reusing installed engine {name}", flush=True)
+            return name
+
+        archive = self.engine_artifacts / f"{name}.tar.gz"
+        if not archive.is_file():
+            raise ValueError(f"Missing matching debug engine archive: {archive}")
+        out = runner.src / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        current = out / "ci"
+        if current.exists() and self.installed_engine is None:
+            raise ValueError(f"Unexpected pre-existing golden engine output: {current}")
+        # Install a fresh pair together. Overlaying a second tarball could leave
+        # files from the baseline in a target that no longer produces them.
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            staging = Path(staging)
+            self.run(["tar", "-xzf", archive, "-C", staging])
+            previous = staging / "previous"
+            if self.installed_engine:
+                current.rename(previous)
+            try:
+                (staging / "out/ci").rename(current)
+                runner.validate_app(["debug"])
+            except BaseException:
+                if current.exists():
+                    current.rename(staging / "rejected")
+                if previous.exists():
+                    previous.rename(current)
+                raise
+        self.installed_engine = name
+        print(f"Restored verified engine {name}", flush=True)
+        return name
+
     def checkout(self, revision):
         # Only operate in the dedicated checkout created by setup-flutter-tests.
         workspace = os.environ.get("GITHUB_WORKSPACE")
@@ -209,14 +250,17 @@ class Golden:
             raise ValueError("Golden checkout must be the dedicated workspace/flutter clone")
         self.android_command("restore-flutter-wrapper")
         self.run(["git", "checkout", "--force", "--detach", revision])
-        self.run(["gclient", "sync", "-D", "--no-history", "-j2"])
         actual = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         if actual != revision:
-            raise ValueError("gclient sync moved the pinned golden source revision")
+            raise ValueError(f"Expected golden source revision {revision}, found {actual}")
+        previous = self.installed_engine
+        artifact = self.restore_debug_engine()
+        if previous and previous != artifact:
+            self.run([self.root / "bin/flutter", "clean"], cwd=self.project)
         self.run([self.root / "bin/flutter", "pub", "get"])
         self.run([self.root / "bin/dart", "pub", "get"], cwd=self.root / "dev/bots")
-        self.android_command("build-app", "--mode", "debug")
         self.android_command("install-flutter-wrapper", "--modes", "debug")
+        return artifact
 
     def baseline_images(self):
         env = {**os.environ, "UPDATE_GOLDENS": "1", "SHARD": self.suite,
@@ -258,10 +302,10 @@ class Golden:
         captured = self.outputs / "baseline-images"
         statuses = {}
         metadata = {"suite": self.suite, "target_sha": self.source, "baseline_sha": self.baseline,
-                    "engine_policy": "source Engine built separately for baseline and target",
+                    "engine_artifacts": {},
                     "golden_policy": "same emulator; update enabled only on official baseline"}
         try:
-            self.checkout(self.baseline)
+            metadata["engine_artifacts"]["baseline"] = self.checkout(self.baseline)
             contexts.enter_context(session(self.outputs / "avd"))
             with self.local_comparator():
                 self.baseline_images()
@@ -274,8 +318,7 @@ class Golden:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(directory / filename, destination)
             metadata["baseline_images"] = inventory
-            self.android_command("restore-flutter-wrapper")
-            self.checkout(self.source)
+            metadata["engine_artifacts"]["target"] = self.checkout(self.source)
             directory = self.project / "test_driver"
             # Reintroduce only references built from the trusted baseline.
             for filename in inventory:
@@ -326,6 +369,7 @@ def main():
     selection.add_argument("--suite", choices=SUITES)
     selection.add_argument("--plan", action="store_true")
     parser.add_argument("--flutter-root", type=Path, default=Path(os.environ.get("FLUTTER_ROOT", "flutter")))
+    parser.add_argument("--engine-artifacts", type=Path, default=Path("engine-artifacts"))
     parser.add_argument("--outputs", type=Path, default=Path(os.environ.get("FLUTTER_TEST_OUTPUTS_DIR", "test-results")) / "golden")
     args = parser.parse_args()
     if args.plan:
@@ -350,7 +394,7 @@ def main():
     scheduled = source_matrix(args.flutter_root)
     if args.suite not in {entry["suite"] for entry in scheduled["include"]}:
         raise ValueError(f"Android golden suite is not scheduled by the official target CI: {args.suite}")
-    return Golden(args.flutter_root, args.outputs, args.suite).execute()
+    return Golden(args.flutter_root, args.outputs, args.suite, args.engine_artifacts).execute()
 
 
 if __name__ == "__main__":

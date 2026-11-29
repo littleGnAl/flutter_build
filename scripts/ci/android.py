@@ -7,9 +7,11 @@ import argparse
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -83,6 +85,26 @@ def local_gn(arguments):
     if "--no-lto" not in result:
         result.append("--no-lto")
     return result
+
+
+def app_artifact_name(recipe):
+    digest = hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return f"android-app-engine-{recipe['sha']}-{recipe['host']}-{recipe['abi']}-{recipe['mode']}-{digest}"
+
+
+def app_engine_plan(runner, source, baseline, emulators):
+    pairs = [(source, mode) for mode in ("debug", "profile", "release")] if emulators else []
+    if baseline:
+        pairs.extend([(source, "debug"), (baseline, "debug")])
+    rows = []
+    for sha, mode in dict.fromkeys(pairs):
+        recipe = runner.app_recipe(mode, revision=sha)
+        rows.append({"sha": sha, "mode": mode, "artifact": app_artifact_name(recipe)})
+    debug = [row for row in rows if row["mode"] == "debug"]
+    names = {row["sha"]: row["artifact"] for row in debug}
+    return {"debug": {"include": debug}, "aot": {"include": [r for r in rows if r["mode"] != "debug"]},
+            "target-debug": names.get(source, ""), "baseline-debug": names.get(baseline, ""),
+            "baseline": baseline}
 
 
 def android_ndk(root):
@@ -364,22 +386,30 @@ class Android:
                 if code:
                     raise subprocess.CalledProcessError(code, command)
 
-    def config(self, filename, name):
-        config = json.loads((self.src / "flutter/ci/builders" / filename).read_text())
+    def config(self, filename, name, revision=None):
+        path = self.src / "flutter/ci/builders" / filename
+        contents = (subprocess.check_output(["git", "show", f"{revision}:{path.relative_to(self.root)}"],
+                                            cwd=self.root, text=True) if revision else path.read_text())
+        config = json.loads(contents)
         return next(b for b in config["builds"] if b["name"] == name)
 
-    def build(self, filename, name, targets=None):
-        config = self.config(filename, name)
-        gn = local_gn(config["gn"])
-        self.run(["./flutter/tools/gn", *gn], self.src)
-        self.run(["ninja", "-j2", "-C", f"out/{name}",
-                  *(targets if targets is not None else config["ninja"]["targets"])], self.src)
+    @staticmethod
+    def build_spec(config, targets=None):
+        return {"variant": config["name"], "gn": local_gn(config["gn"]),
+                "targets": config["ninja"]["targets"] if targets is None else targets}
 
-    def build_app(self, mode):
+    def run_build(self, spec):
+        self.run(["./flutter/tools/gn", *spec["gn"]], self.src)
+        self.run(["ninja", "-j2", "-C", f"out/{spec['variant']}", *spec["targets"]], self.src)
+
+    def build(self, filename, name, targets=None):
+        self.run_build(self.build_spec(self.config(filename, name), targets))
+
+    def app_builds(self, mode, revision=None):
         filename = "linux_android_debug_engine.json" if mode == "debug" else "linux_android_aot_engine.json"
-        self.build(filename, f"ci/android_{mode}_x64")
+        target = self.config(filename, f"ci/android_{mode}_x64", revision)
         # Use the official mode's GN setup; build local tooling, not the host UT suite.
-        host_config = self.config("linux_host_engine_test.json", f"ci/host_{mode}_test")
+        host_config = self.config("linux_host_engine_test.json", f"ci/host_{mode}_test", revision)
         sdk_targets = [t for t in host_config["ninja"]["targets"]
                        if t in ("flutter/build/dart:dart_sdk", "flutter/build/dart:copy_dart_sdk")]
         if not sdk_targets:
@@ -388,15 +418,36 @@ class Android:
                         "flutter/shell/testing", "flutter/tools/font_subset",
                         "flutter/impeller/compiler:impellerc",
                         "flutter/impeller/tessellator:tessellator_shared", "sky_engine"]
-        if (self.src / "flutter/tools/const_finder/BUILD.gn").is_file():
+        const_finder = self.src / "flutter/tools/const_finder/BUILD.gn"
+        has_const_finder = (subprocess.check_output(
+            ["git", "ls-tree", "--name-only", revision, "--", str(const_finder.relative_to(self.root))],
+            cwd=self.root, text=True).strip() if revision else const_finder.is_file())
+        if has_const_finder:
             host_targets.append("flutter/tools/const_finder")
-        self.build("linux_host_engine_test.json", f"ci/host_{mode}_test", host_targets)
-        if not self.dry_run:
-            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
-            for name in (f"ci/android_{mode}_x64", f"ci/host_{mode}_test"):
-                (self.src / "out" / name / "flutter-ci-build.json").write_text(
-                    json.dumps({"sha": sha, "variant": name}))
-            self.engine_aliases([mode])
+        return [self.build_spec(target), self.build_spec(host_config, host_targets)]
+
+    def app_recipe(self, mode, revision=None):
+        sha = revision or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        return {"sha": sha, "host": "linux-x64", "abi": "x86_64", "mode": mode,
+                "builds": self.app_builds(mode, revision)}
+
+    def build_app(self, mode, expected_artifact=None):
+        if self.dry_run:
+            for spec in self.app_builds(mode):
+                self.run_build(spec)
+            return
+        if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+            raise ValueError("The Android x64 app engine builder requires a Linux x86_64 host")
+        recipe = self.app_recipe(mode)
+        artifact = app_artifact_name(recipe)
+        if expected_artifact and expected_artifact != artifact:
+            raise ValueError(f"Planned {expected_artifact}, but the checkout would build {artifact}")
+        print(f"Building {artifact}", flush=True)
+        for spec in recipe["builds"]:
+            self.run_build(spec)
+            manifest = self.src / "out" / spec["variant"] / "flutter-ci-build.json"
+            manifest.write_text(json.dumps({**recipe, "variant": spec["variant"]}, indent=2) + "\n")
+        self.engine_aliases([mode])
 
     def native_avd(self):
         config = self.config("linux_android_emulator.json", "ci/android_emulator_debug_x64")
@@ -567,6 +618,11 @@ class Android:
                 missing.append(str(target / "clang_x64/gen_snapshot"))
             if missing:
                 raise ValueError("Incomplete source runtime artifact:\n" + "\n".join(missing))
+            recipe = self.app_recipe(mode)
+            for spec in recipe["builds"]:
+                manifest = self.src / "out" / spec["variant"] / "flutter-ci-build.json"
+                if json.loads(manifest.read_text()) != {**recipe, "variant": spec["variant"]}:
+                    raise ValueError(f"Engine manifest does not match {app_artifact_name(recipe)}: {manifest}")
 
     def restore_wrapper(self):
         binary = self.root / "bin/flutter"
@@ -627,6 +683,9 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("plan")
+    engine_plan = sub.add_parser("plan-app-engines")
+    engine_plan.add_argument("--emulators", choices=("true", "false"), required=True)
+    engine_plan.add_argument("--goldens", choices=("true", "false"), required=True)
     sub.add_parser("native-avd")
     sub.add_parser("prepare-gradle-dependencies")
     sub.add_parser("java")
@@ -634,6 +693,7 @@ def main():
     sub.add_parser("native")
     build_app = sub.add_parser("build-app")
     build_app.add_argument("--mode", choices=["debug", "profile", "release"], required=True)
+    build_app.add_argument("--expected-artifact")
     wrapper = sub.add_parser("install-flutter-wrapper")
     wrapper.add_argument("--modes", required=True)
     sub.add_parser("restore-flutter-wrapper")
@@ -660,6 +720,12 @@ def main():
                     output.write(line)
             else:
                 print(line, end="")
+    elif args.command == "plan-app-engines":
+        from prepare_checkout import git, official_baseline
+        source = git(runner.root, "rev-parse", "HEAD")
+        baseline = official_baseline(runner.root, source) if args.goldens == "true" else ""
+        for key, value in app_engine_plan(runner, source, baseline, args.emulators == "true").items():
+            print(f"{key}={json.dumps(value, separators=(',', ':')) if isinstance(value, dict) else value}")
     elif args.command == "native-avd":
         for key, value in runner.native_avd().items():
             print(f"{key}={value}")
@@ -680,7 +746,7 @@ def main():
         finally:
             runner.collect_adb()
     elif args.command == "build-app":
-        runner.build_app(args.mode)
+        runner.build_app(args.mode, args.expected_artifact)
     elif args.command == "install-flutter-wrapper":
         runner.install_wrapper(args.modes.split(","))
     elif args.command == "restore-flutter-wrapper":

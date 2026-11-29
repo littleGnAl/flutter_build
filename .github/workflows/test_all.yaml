@@ -68,6 +68,7 @@ jobs:
     if: inputs.test_suite == 'all' || inputs.test_suite == 'android'
     uses: ./.github/workflows/test_android.yaml
     with:
+      suites: all
       flutter_repo: ${{ inputs.flutter_repo }}
       flutter_ref: ${{ inputs.flutter_ref }}
       resolved_sha: ${{ needs.resolve.outputs.sha }}
@@ -92,7 +93,7 @@ jobs:
       ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
   android-goldens:
     needs: resolve
-    if: inputs.test_suite == 'all' || inputs.test_suite == 'android' || inputs.test_suite == 'android-goldens'
+    if: inputs.test_suite == 'android-goldens'
     uses: ./.github/workflows/test_android_goldens.yaml
     with:
       flutter_repo: ${{ inputs.flutter_repo }}
