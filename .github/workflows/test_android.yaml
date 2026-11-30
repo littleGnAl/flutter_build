@@ -207,6 +207,7 @@ jobs:
         with:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
+          android_ndk: 'true'
           engine: 'false'
       - uses: actions/setup-java@v4
         with:
@@ -232,10 +233,6 @@ jobs:
           sudo chmod 666 /dev/kvm
           test -r /dev/kvm
           test -w /dev/kvm
-      - name: Install the task's Android NDK
-        env:
-          NDK_VERSION: ${{ matrix.ndk }}
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"'
       - uses: ./.github/actions/setup-official-avd
         with:
           config: ${{ matrix.avd_config }}
@@ -272,6 +269,7 @@ jobs:
         with:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
+          android_ndk: 'true'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -311,6 +309,7 @@ jobs:
         with:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
+          android_ndk: 'true'
           engine: 'false'
       - uses: actions/setup-java@v4
         with:
@@ -368,6 +367,7 @@ jobs:
         with:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
+          android_ndk: 'true'
           baseline_sha: ${{ needs.resolve.outputs.baseline }}
       - name: Download target debug engine
         uses: actions/download-artifact@v4

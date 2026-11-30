@@ -107,20 +107,43 @@ def app_engine_plan(runner, source, baseline, emulators):
             "baseline": baseline}
 
 
-def android_ndk(root):
+def android_ndk(root, revision=None):
     candidates = (
         "packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt",
         "packages/flutter_tools/gradle/src/main/groovy/flutter.groovy",
         "packages/flutter_tools/gradle/flutter.gradle",
     )
     for relative in candidates:
-        source = root / relative
-        if source.is_file():
-            match = re.search(r'\bndkVersion\b(?:\s*:\s*String)?\s*=\s*[\'"]([0-9.]+)[\'"]',
-                              source.read_text())
-            if match:
-                return match[1], relative
+        if revision:
+            blob = subprocess.run(["git", "show", f"{revision}:{relative}"], cwd=root,
+                                  capture_output=True, text=True)
+            if blob.returncode:
+                continue
+            contents = blob.stdout
+        else:
+            source = root / relative
+            if not source.is_file():
+                continue
+            contents = source.read_text()
+        match = re.search(r'\bndkVersion\b(?:\s*:\s*String)?\s*=\s*[\'"](\d+\.\d+\.\d+)[\'"]', contents)
+        if match:
+            return match[1], relative
     raise ValueError("Cannot determine the target ref's Android NDK version from its Flutter extension")
+
+
+def complete_ndk(directory, version):
+    metadata = directory / "source.properties"
+    if not metadata.is_file() or not (directory / "ndk-build").is_file():
+        return False
+    properties = dict(re.findall(r"(?m)^(Pkg\.(?:BaseRevision|Revision))[ \t]*=[ \t]*(\S+)[ \t]*$",
+                                 metadata.read_text(errors="replace")))
+    revision = properties.get("Pkg.Revision", "")
+    # sdkmanager also uses numerical package IDs for preview NDKs such as r28-beta2.
+    if revision != version and not (properties.get("Pkg.BaseRevision") == version
+                                    and revision.startswith(version + "-")):
+        return False
+    return any((toolchain / "bin/clang").is_file() and (toolchain / "sysroot/usr/include").is_dir()
+               for toolchain in (directory / "toolchains/llvm/prebuilt").glob("*"))
 
 
 def task_is_noop(source):
@@ -454,6 +477,59 @@ class Android:
         test = next(t for t in config["tests"] if "android_virtual_device" in t.get("contexts", []))
         return avd_dependencies({"dependencies": test["test_dependencies"]}, config)
 
+    def prepare_ndk(self, version):
+        import fcntl
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError(f"Invalid Android NDK revision: {version!r}")
+        sdk = Path(os.environ["ANDROID_HOME"]).resolve()
+        manager = sdk / "cmdline-tools/latest/bin/sdkmanager"
+        target = sdk / "ndk" / version
+        if self.dry_run:
+            self.run([manager, f"--sdk_root={sdk}", f"ndk;{version}"])
+            return
+        if complete_ndk(target, version):
+            print(f"Using installed Android NDK {version} at {target}", flush=True)
+            return
+        target.parent.mkdir(exist_ok=True)
+        with (target.parent / f".flutter-ci-{version}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if complete_ndk(target, version):
+                print(f"Using installed Android NDK {version} at {target}", flush=True)
+                return
+            # sdkmanager can leave an apparently installed package after an EOF.
+            # A fresh SDK root for each attempt keeps incomplete downloads away from Gradle.
+            delays = (0, 5, 20)
+            for attempt, delay in enumerate(delays, start=1):
+                if delay:
+                    time.sleep(delay)
+                print(f"Preparing Android NDK {version}, attempt {attempt}/{len(delays)}", flush=True)
+                with tempfile.TemporaryDirectory(prefix=".flutter-ci-ndk-", dir=target.parent) as temporary:
+                    staging = Path(temporary)
+                    if (sdk / "licenses").is_dir():
+                        shutil.copytree(sdk / "licenses", staging / "licenses")
+                    prepared = staging / "ndk" / version
+                    try:
+                        self.run([manager, f"--sdk_root={staging}", f"ndk;{version}"],
+                                 env={**os.environ, "ANDROID_HOME": str(staging), "ANDROID_SDK_ROOT": str(staging)})
+                        if not complete_ndk(prepared, version):
+                            raise ValueError(f"sdkmanager produced an incomplete NDK {version}")
+                    except (subprocess.CalledProcessError, ValueError) as error:
+                        if attempt == len(delays):
+                            raise
+                        print(f"NDK installation will retry: {error}", flush=True)
+                        continue
+                    previous = staging / "previous"
+                    if target.exists() or target.is_symlink():
+                        target.rename(previous)
+                    try:
+                        prepared.rename(target)
+                    except OSError:
+                        if previous.exists() or previous.is_symlink():
+                            previous.rename(target)
+                        raise
+                    print(f"Installed verified Android NDK {version} at {target}", flush=True)
+                    return
+
     def prepare_gradle_dependencies(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
             plugin = Path(directory) / "gradle_seed"
@@ -687,6 +763,8 @@ def main():
     engine_plan.add_argument("--emulators", choices=("true", "false"), required=True)
     engine_plan.add_argument("--goldens", choices=("true", "false"), required=True)
     sub.add_parser("native-avd")
+    ndk = sub.add_parser("prepare-ndk")
+    ndk.add_argument("--baseline", default="")
     sub.add_parser("prepare-gradle-dependencies")
     sub.add_parser("java")
     sub.add_parser("build-native")
@@ -732,6 +810,14 @@ def main():
             if "GITHUB_OUTPUT" in os.environ:
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     output.write(f"{key}={value}\n")
+    elif args.command == "prepare-ndk":
+        versions = [android_ndk(runner.root)[0]]
+        if args.baseline:
+            if not re.fullmatch(r"[0-9a-f]{40}", args.baseline):
+                raise ValueError(f"Invalid golden baseline: {args.baseline!r}")
+            versions.append(android_ndk(runner.root, args.baseline)[0])
+        for version in dict.fromkeys(versions):
+            runner.prepare_ndk(version)
     elif args.command == "prepare-gradle-dependencies":
         runner.prepare_gradle_dependencies()
     elif args.command == "java":

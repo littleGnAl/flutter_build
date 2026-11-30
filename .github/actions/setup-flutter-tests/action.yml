@@ -10,6 +10,9 @@ inputs:
   baseline_sha:
     description: Official merge base already selected for a golden comparison
     default: ''
+  android_ndk:
+    description: Prepare the NDK required by the Android Gradle tasks
+    default: 'false'
   engine:
     description: Sync the Engine dependencies for source builds
     default: 'false'
@@ -64,6 +67,12 @@ runs:
       with:
         distribution: temurin
         java-version: '25'
+    - name: Prepare and verify the source revision's Android NDK
+      if: inputs.android_ndk == 'true'
+      shell: bash
+      env:
+        GOLDEN_BASELINE: ${{ inputs.baseline_sha }}
+      run: python3 scripts/ci/android.py prepare-ndk --baseline "$GOLDEN_BASELINE"
     - name: Prepare SDK tools
       shell: bash
       run: |
