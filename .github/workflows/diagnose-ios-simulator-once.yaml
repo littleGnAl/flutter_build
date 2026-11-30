@@ -1,0 +1,32 @@
+name: Diagnose iOS simulator jobs
+on:
+  push:
+    branches: [littlegnal/fix-ios-simulator-jobs]
+    paths: [.github/workflows/diagnose-ios-simulator-once.yaml]
+permissions:
+  actions: read
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize existing public UIScene diagnostics
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/littleGnAl/flutter_build/actions/artifacts/15379698877/zip > diagnostics.zip
+          python3 - <<'PY'
+          import re
+          from zipfile import ZipFile
+          failure = re.compile(r'Test Scenario|\*\* TEST FAILED|\*\* BUILD FAILED|assertion failed|XCTAssert|error:|out of .+ native tests|Exception:|timed out|\.\.\. Finished task', re.I)
+          with ZipFile('diagnostics.zip') as z:
+              print('Diagnostic files:', ', '.join(z.namelist()[:40]))
+              for name in z.namelist():
+                  if name.endswith('-devicelab.json'):
+                      print(name, z.read(name).decode('utf-8', 'replace')[:4000])
+                  if name.endswith('uiscene_plugin_lifecycle_test_ios.log'):
+                      lines = z.read(name).decode('utf-8', 'replace').splitlines()
+                      for line in [s for s in lines if failure.search(s)][-100:]:
+                          print(line[:800])
+          PY
