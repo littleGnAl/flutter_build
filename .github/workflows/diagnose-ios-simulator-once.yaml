@@ -16,17 +16,23 @@ jobs:
         run: |
           set -euo pipefail
           gh api repos/littleGnAl/flutter_build/actions/artifacts/15379698877/zip > diagnostics.zip
+          gh api repos/littleGnAl/flutter_build/actions/artifacts/15375676338/zip > universal.zip
           python3 - <<'PY'
           import re
           from zipfile import ZipFile
-          failure = re.compile(r'Test Scenario|\*\* TEST FAILED|\*\* BUILD FAILED|assertion failed|XCTAssert|error:|out of .+ native tests|Exception:|timed out|\.\.\. Finished task', re.I)
-          with ZipFile('diagnostics.zip') as z:
-              print('Diagnostic files:', ', '.join(z.namelist()[:40]))
-              for name in z.namelist():
-                  if name.endswith('-devicelab.json'):
-                      print(name, z.read(name).decode('utf-8', 'replace')[:4000])
-                  if name.endswith('uiscene_plugin_lifecycle_test_ios.log'):
-                      lines = z.read(name).decode('utf-8', 'replace').splitlines()
-                      for line in [s for s in lines if failure.search(s)][-100:]:
-                          print(line[:800])
+          for filename in ('diagnostics.zip', 'universal.zip'):
+              with ZipFile(filename) as z:
+                  for name in z.namelist():
+                      if name.endswith('simulator-errors.log'):
+                          l = z.read(name).decode('utf-8', 'replace').splitlines()
+                          for s in [s for s in l if re.search(r'flutter-dashboard|applinks|associated domain', s, re.I)][-25:]:
+                              print(s[:750])
+                      if name.endswith('uiscene_plugin_lifecycle_test_ios.log'):
+                          lines = z.read(name).decode('utf-8', 'replace').splitlines()
+                          for i, line in enumerate(lines):
+                              if 'Warm start Universal Link' in line and 'error:' in line:
+                                  for s in [s for s in lines[max(0, i-130):i] if 'Opening default application' in s or 'mobilesafari' in s][-10:]:
+                                      print(s[:750])
+                                  for s in lines[i:i+24]:
+                                      print(s[:750])
           PY
