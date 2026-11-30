@@ -424,7 +424,9 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
     }, indent=2) + "\n")
     task_source = directory / "bin/tasks" / (task + ".dart")
     original = None
-    if task in {"module_test_ios", "module_uiscene_test_ios"}:
+    if task in {
+        "module_test_ios", "module_uiscene_test_ios", "uiscene_plugin_lifecycle_test_ios",
+    }:
         original = task_source.read_bytes()
         content = original.decode("utf-8")
         patched = patch_config_only_codesigning(content)
