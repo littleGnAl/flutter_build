@@ -2,6 +2,7 @@
 """Run Flutter's iOS CI entry points from the selected Flutter checkout."""
 
 import argparse
+from contextlib import ExitStack
 import difflib
 import json
 import os
@@ -186,6 +187,49 @@ def patch_config_only_codesigning(content):
     # subsequent builds and tests intact, including their modes and assertions.
     command = r"(flutter\(\s*'build',\s*options: <String>\['ios', '--config-only')(, '-v')?\]"
     return re.sub(command, lambda match: match[1] + ", '--no-codesign'" + (match[2] or "") + "]", content)
+
+
+# The CocoaPods add-to-app task copies these templates into two UIKit scenarios.
+UNIVERSAL_LINK_TEST_SOURCES = {
+    "ios_universal_link_test": (
+        "ios_universal_link/ios/RunnerUITests/RunnerUITests.swift",
+    ),
+    "uiscene_plugin_lifecycle_test_ios": (
+        "ios_add2app_uiscene/native/UITests-DeepLinks-SceneEvents.swift",
+        "ios_add2app_uiscene/native/UITests-DeepLinks-ApplicationEvents.swift",
+    ),
+}
+
+
+def patch_warm_universal_link_delivery(content):
+    """Wait for the OS to deliver the link before interacting with the app."""
+    test = r"(?ms)^  func testWarmStartUniversalLink\(\) throws \{\n.*?^  \}"
+    original = '    XCUIDevice.shared.system.open(url)\n'
+    replacement = r"""    // A fresh simulator can initially route HTTPS to Safari while Associated
+    // Domains is being registered. Do not activate the app ourselves: that
+    // would resume it without delivering the Universal Link.
+    let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+    for attempt in 1...3 {
+      XCUIDevice.shared.system.open(url)
+      if app.wait(for: .runningForeground, timeout: 5) {
+        break
+      }
+      guard attempt < 3, safari.state == .runningForeground,
+        app.state == .runningBackground || app.state == .runningBackgroundSuspended
+      else {
+        XCTFail("System did not deliver the Universal Link: \(url); app=\(app.state), Safari=\(safari.state)")
+        return
+      }
+      print("Universal Link opened Safari on attempt \(attempt); retrying system delivery")
+      XCUIDevice.shared.press(.home)
+    }
+"""
+    def patch(match):
+        body = match[0]
+        if 'https://flutter-dashboard.appspot.com/' not in body or body.splitlines().count(original.rstrip()) != 1:
+            return body
+        return body.replace(original, replacement, 1)
+    return re.sub(test, patch, content, count=1)
 
 
 def scenario_working_directory(src, shell):
@@ -422,25 +466,30 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         "engine_origin": "selected-framework-and-tools-with-baseline-engine",
         "task": task, "source_target": source_target, "cpu": entry["cpu"],
     }, indent=2) + "\n")
-    task_source = directory / "bin/tasks" / (task + ".dart")
-    original = None
-    if task in {
-        "module_test_ios", "module_uiscene_test_ios", "uiscene_plugin_lifecycle_test_ios",
-    }:
-        original = task_source.read_bytes()
-        content = original.decode("utf-8")
-        patched = patch_config_only_codesigning(content)
-        if patched == content:
-            original = None
-    try:
-        if original is not None:
-            save_patch(root, task_source, content, patched, results, task + "-config-only")
+    with ExitStack() as restore_sources:
+        def apply_patch(path, patch, label):
+            if not path.is_file():
+                return
+            original = path.read_bytes()
+            content = original.decode("utf-8")
+            patched = patch(content)
+            if content != patched:
+                restore_sources.callback(path.write_bytes, original)
+                save_patch(root, path, content, patched, results, label)
+
+        if task in {
+            "module_test_ios", "module_uiscene_test_ios", "uiscene_plugin_lifecycle_test_ios",
+        }:
+            apply_patch(directory / "bin/tasks" / (task + ".dart"),
+                        patch_config_only_codesigning, task + "-config-only")
+        if simulator:
+            for relative in UNIVERSAL_LINK_TEST_SOURCES.get(task, ()):
+                path = root / "dev/integration_tests" / relative
+                apply_patch(path, patch_warm_universal_link_delivery,
+                            task + "-" + path.stem + "-warm-universal-link")
         code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
                     "--results-file", str(results / (task + "-devicelab.json"))],
                    cwd=directory, log=results / (task + ".log"), check=False)
-    finally:
-        if original is not None:
-            task_source.write_bytes(original)
     (results / "results.json").write_text(json.dumps({task: code}, indent=2) + "\n")
     return int(bool(code))
 
