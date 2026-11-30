@@ -202,33 +202,56 @@ UNIVERSAL_LINK_TEST_SOURCES = {
 
 
 def patch_warm_universal_link_delivery(content):
-    """Wait for the OS to deliver the link before interacting with the app."""
+    """Wait for the simulator's domain association before the upstream warm launch."""
     test = r"(?ms)^  func testWarmStartUniversalLink\(\) throws \{\n.*?^  \}"
-    original = '    XCUIDevice.shared.system.open(url)\n'
-    replacement = r"""    // A fresh simulator can initially route HTTPS to Safari while Associated
-    // Domains is being registered. Do not activate the app ourselves: that
-    // would resume it without delivering the Universal Link.
+    launch = '    let app = XCUIApplication()\n    app.launch()\n'
+    url = r'^    let url = URL\(string: "https://flutter-dashboard\.appspot\.com/[^"\n]*"\)!\n'
+    delivery = '    XCUIDevice.shared.system.open(url)\n'
+    readiness = r"""    // XCTest installs the target on its first launch. From a terminated state
+    // only the system URL request can bring the app forward.
     let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
-    for attempt in 1...3 {
+    app.launch()
+    app.terminate()
+    guard app.wait(for: .notRunning, timeout: 10) else {
+      XCTFail("Could not terminate the app before checking its Universal Link")
+      return
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 120
+    while true {
       XCUIDevice.shared.system.open(url)
       if app.wait(for: .runningForeground, timeout: 5) {
+        app.terminate()
         break
       }
-      guard attempt < 3, safari.state == .runningForeground,
-        app.state == .runningBackground || app.state == .runningBackgroundSuspended
-      else {
-        XCTFail("System did not deliver the Universal Link: \(url); app=\(app.state), Safari=\(safari.state)")
+      guard app.state == .notRunning, safari.state == .runningForeground,
+        ProcessInfo.processInfo.systemUptime < deadline else {
+        XCTFail("Universal Link association was not ready for \(url); app=\(app.state), Safari=\(safari.state)")
         return
       }
-      print("Universal Link opened Safari on attempt \(attempt); retrying system delivery")
+      print("Waiting for iOS to associate \(url.host ?? url.absoluteString) with the test app")
       XCUIDevice.shared.press(.home)
     }
 """
+    warm_delivery = r"""    guard app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended else {
+      XCTFail("The app did not enter the background before the warm Universal Link")
+      return
+    }
+    XCUIDevice.shared.system.open(url)
+    guard app.wait(for: .runningForeground, timeout: 10) else {
+      XCTFail("The warm Universal Link did not foreground the app: \(url)")
+      return
+    }
+"""
+
     def patch(match):
         body = match[0]
-        if 'https://flutter-dashboard.appspot.com/' not in body or body.splitlines().count(original.rstrip()) != 1:
+        link = re.search(url, body, re.MULTILINE)
+        if not link or body.count(launch) != 1 or link[0] + delivery not in body:
             return body
-        return body.replace(original, replacement, 1)
+        body = body.replace(link[0] + delivery, warm_delivery, 1)
+        prepared = '    let app = XCUIApplication()\n' + link[0] + readiness + '\n    app.launch()\n'
+        return body.replace(launch, prepared, 1)
+
     return re.sub(test, patch, content, count=1)
 
 
@@ -489,7 +512,8 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
                             task + "-" + path.stem + "-warm-universal-link")
         code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
                     "--results-file", str(results / (task + "-devicelab.json"))],
-                   cwd=directory, log=results / (task + ".log"), check=False)
+                   cwd=directory, log=results / (task + ".log"),
+                   env={**os.environ, "FLUTTER_LOGS_DIR": str(results.resolve())}, check=False)
     (results / "results.json").write_text(json.dumps({task: code}, indent=2) + "\n")
     return int(bool(code))
 

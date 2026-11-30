@@ -128,6 +128,10 @@ class IOSCITests(unittest.TestCase):
     def test_warm_universal_link_waits_for_real_system_delivery(self):
         before = """class RunnerUITests: XCTestCase {
   func testWarmStartUniversalLink() throws {
+    let app = XCUIApplication()
+    app.launch()
+    XCTAssertTrue(button.waitForExistence(timeout: 10))
+    XCUIDevice.shared.press(.home)
     let url = URL(string: "https://flutter-dashboard.appspot.com/warm")!
     XCUIDevice.shared.system.open(url)
     XCTAssertTrue(button.waitForExistence(timeout: 10))
@@ -139,14 +143,19 @@ class IOSCITests(unittest.TestCase):
 }
 """
         after = ios.patch_warm_universal_link_delivery(before)
-        self.assertIn('for attempt in 1...3', after)
-        self.assertIn('app.wait(for: .runningForeground, timeout: 5)', after)
-        self.assertIn('attempt < 3, safari.state == .runningForeground', after)
-        self.assertIn('app.state == .runningBackgroundSuspended', after)
+        readiness, warm = after.rsplit('    app.launch()\n', 1)
+        self.assertIn('app.launch()\n    app.terminate()', readiness)
+        self.assertIn('app.wait(for: .notRunning', readiness)
+        self.assertIn('app.state == .notRunning, safari.state == .runningForeground', readiness)
+        self.assertIn('ProcessInfo.processInfo.systemUptime < deadline', readiness)
+        self.assertIn('app.terminate()\n        break', readiness)
+        measured, custom_scheme = warm.split('  func testWarmStartCustomScheme', 1)
+        self.assertEqual(measured.count('XCUIDevice.shared.system.open(url)'), 1)
+        self.assertIn('app.wait(for: .runningBackground', measured)
+        self.assertIn('app.wait(for: .runningForeground', measured)
         self.assertNotIn('app.activate()', after)
-        self.assertLess(after.index('XCTFail('), after.index('button.tap()'))
-        self.assertEqual(before.split('  func testWarmStartCustomScheme')[1],
-                         after.split('  func testWarmStartCustomScheme')[1])
+        self.assertTrue(measured.endswith('    XCTAssertTrue(button.waitForExistence(timeout: 10))\n    button.tap()\n  }\n'))
+        self.assertEqual(before.split('  func testWarmStartCustomScheme')[1], custom_scheme)
         self.assertEqual(ios.patch_warm_universal_link_delivery(after), after)
         unrelated = before.replace('flutter-dashboard.appspot.com', 'example.org')
         self.assertEqual(ios.patch_warm_universal_link_delivery(unrelated), unrelated)
@@ -467,6 +476,7 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
             self.assertEqual(run.call_args.args[0], [root / "bin/cache/dart-sdk/bin/dart",
                 "bin/test_runner.dart", "test", "--exit", "--task", task,
                 "--results-file", str(results / (task + "-devicelab.json"))])
+            self.assertEqual(run.call_args.kwargs["env"]["FLUTTER_LOGS_DIR"], str(results.resolve()))
             unscheduled = fixture_policy(root, branch="master", removed={"Mac " + task})
             self.assertNotIn(task, ios.simulator_tasks(root, policy=unscheduled))
 
