@@ -201,7 +201,7 @@ UNIVERSAL_LINK_TEST_SOURCES = {
 }
 
 
-def patch_warm_universal_link_delivery(content, *, readiness_seconds=120):
+def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
     """Wait for the simulator's domain association before the upstream warm launch."""
     test = r"(?ms)^  func testWarmStartUniversalLink\(\) throws \{\n.*?^  \}"
     launch = '    let app = XCUIApplication()\n    app.launch()\n'
@@ -216,7 +216,7 @@ def patch_warm_universal_link_delivery(content, *, readiness_seconds=120):
       XCTFail("Could not terminate the app before checking its Universal Link")
       return
     }
-    let deadline = ProcessInfo.processInfo.systemUptime + AASA_READINESS_SECONDS
+    let deadline = ProcessInfo.processInfo.systemUptime + 120
     while true {
       XCUIDevice.shared.system.open(url)
       if app.wait(for: .runningForeground, timeout: 5) {
@@ -243,13 +243,44 @@ def patch_warm_universal_link_delivery(content, *, readiness_seconds=120):
     }
 """
 
-    readiness = readiness.replace("AASA_READINESS_SECONDS", str(readiness_seconds))
+    # Standalone XCTest re-registration can refresh AASA between a cold probe
+    # and the warm request. Perform the readiness polling with the actual warm
+    # system request, without relaunching the target or bypassing URL routing.
+    standalone_delivery = r"""    func appIsInBackground() -> Bool {
+      app.state == .runningBackground || app.state == .runningBackgroundSuspended
+    }
+    guard app.wait(for: .runningBackground, timeout: 5) || appIsInBackground() else {
+      XCTFail("The app did not enter the background before the warm Universal Link")
+      return
+    }
+    let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+    let deadline = ProcessInfo.processInfo.systemUptime + 240
+    while true {
+      XCUIDevice.shared.system.open(url)
+      if app.wait(for: .runningForeground, timeout: 10) {
+        break
+      }
+      guard appIsInBackground(), safari.state == .runningForeground,
+        ProcessInfo.processInfo.systemUptime < deadline else {
+        XCTFail("The warm Universal Link did not foreground the app: \(url); app=\(app.state), Safari=\(safari.state)")
+        return
+      }
+      print("Waiting for the warm Universal Link while the app remains in the background")
+      XCUIDevice.shared.press(.home)
+      guard appIsInBackground() else {
+        XCTFail("The app left the background while waiting for Universal Link association")
+        return
+      }
+    }
+"""
 
     def patch(match):
         body = match[0]
         link = re.search(url, body, re.MULTILINE)
         if not link or body.count(launch) != 1 or link[0] + delivery not in body:
             return body
+        if preserve_warm_process:
+            return body.replace(link[0] + delivery, link[0] + standalone_delivery, 1)
         body = body.replace(link[0] + delivery, warm_delivery, 1)
         prepared = '    let app = XCUIApplication()\n' + link[0] + readiness + '\n    app.launch()\n'
         return body.replace(launch, prepared, 1)
@@ -709,7 +740,7 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
             for relative in UNIVERSAL_LINK_TEST_SOURCES.get(task, ()):
                 path = root / "dev/integration_tests" / relative
                 apply_patch(path, lambda content: patch_warm_universal_link_delivery(
-                    content, readiness_seconds=240 if task == "ios_universal_link_test" else 120),
+                    content, preserve_warm_process=task == "ios_universal_link_test"),
                     task + "-" + path.stem + "-warm-universal-link")
         try:
             code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
@@ -810,3 +841,4 @@ if __name__ == "__main__":
     except (ValueError, FileNotFoundError, subprocess.CalledProcessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         sys.exit(1)
+

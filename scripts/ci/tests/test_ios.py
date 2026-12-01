@@ -171,9 +171,20 @@ class IOSCITests(unittest.TestCase):
         self.assertIn('app.state == .notRunning, safari.state == .runningForeground', readiness)
         self.assertIn('ProcessInfo.processInfo.systemUptime < deadline', readiness)
         self.assertIn('systemUptime + 120', after)
-        self.assertIn('systemUptime + 240',
-                      ios.patch_warm_universal_link_delivery(before, readiness_seconds=240))
         self.assertIn('app.terminate()\n        break', readiness)
+
+        standalone = ios.patch_warm_universal_link_delivery(before, preserve_warm_process=True)
+        warm_only = standalone.split('  func testWarmStartUniversalLink', 1)[1].split(
+            '  func testWarmStartCustomScheme', 1)[0]
+        self.assertEqual(warm_only.count('app.launch()'), 1)
+        self.assertNotIn('app.terminate()', warm_only)
+        self.assertNotIn('app.activate()', warm_only)
+        self.assertIn('systemUptime + 240', warm_only)
+        self.assertIn('guard appIsInBackground(), safari.state == .runningForeground', warm_only)
+        self.assertIn('guard appIsInBackground() else', warm_only)
+        self.assertLess(warm_only.index('while true'), warm_only.index('XCUIDevice.shared.system.open(url)'))
+        self.assertEqual(ios.patch_warm_universal_link_delivery(
+            standalone, preserve_warm_process=True), standalone)
         measured, custom_scheme = warm.split('  func testWarmStartCustomScheme', 1)
         self.assertEqual(measured.count('XCUIDevice.shared.system.open(url)'), 1)
         self.assertIn('app.wait(for: .runningBackground', measured)
@@ -631,3 +642,4 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
 
 if __name__ == "__main__":
     unittest.main()
+
