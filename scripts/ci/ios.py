@@ -319,6 +319,20 @@ def normalize_result_zip_names(results):
         print(f"Renamed DeviceLab result archive: {candidate.name}", flush=True)
 
 
+def patch_module_ios_xcode_workers(content):
+    """Bound the Add-to-App XCTest build fanout on the hosted macOS runner."""
+    anchor = "            resultBundlePath,\n            'test',\n"
+    if content.count(anchor) != 1:
+        return content
+    replacement = """            resultBundlePath,
+            // Keep build concurrency below the capacity of the hosted runner.
+            '-jobs',
+            '2',
+            'test',
+"""
+    return content.replace(anchor, replacement, 1)
+
+
 def scenario_working_directory(src, shell):
     # Older wrappers invoke this Dart path relative to the working directory;
     # newer wrappers use $SCRIPT_DIR and remain runnable from engine/src.
@@ -512,7 +526,7 @@ def coverage_summary(tasks, unavailable):
                 output.write("- `" + item["task"] + "`: " + item["reason"] + "\n")
 
 
-def plan_tasks(root, results, policy=None, *, link_diagnostics=False):
+def plan_tasks(root, results, policy=None, *, link_diagnostics=False, only_task=None):
     policy = policy or Policy.load(root)
     unavailable = []
     simulator = task_entries(root, SIMULATOR_TASKS, simulator=True, unavailable=unavailable, policy=policy)
@@ -523,8 +537,15 @@ def plan_tasks(root, results, policy=None, *, link_diagnostics=False):
             raise ValueError("Selected Flutter policy does not schedule: " + ", ".join(sorted(missing)))
     baseline = [] if link_diagnostics else task_entries(
         root, BASELINE_TASKS, unavailable=unavailable, policy=policy)
+    if only_task:
+        if link_diagnostics:
+            raise ValueError("Use only one of --link-diagnostics and --only-task")
+        simulator = [entry for entry in simulator if entry["task"] == only_task]
+        baseline = [entry for entry in baseline if entry["task"] == only_task]
+        if not (simulator or baseline):
+            raise ValueError(f"Selected Flutter policy does not schedule: {only_task}")
     plan = {"simulator": {"include": simulator}, "baseline": {"include": baseline},
-            "native": {"include": []} if link_diagnostics else native_matrix(root, policy),
+            "native": {"include": []} if link_diagnostics or only_task else native_matrix(root, policy),
             "unavailable": unavailable}
     results.mkdir(parents=True, exist_ok=True)
     (results / "ios-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -576,6 +597,9 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         }:
             apply_patch(directory / "bin/tasks" / (task + ".dart"),
                         patch_config_only_codesigning, task + "-config-only")
+        if task == "module_test_ios":
+            apply_patch(directory / "bin/tasks" / (task + ".dart"),
+                        patch_module_ios_xcode_workers, task + "-xcode-workers")
         if simulator and task in UNIVERSAL_LINK_TEST_SOURCES:
             apply_patch(directory / "lib/framework/ios.dart",
                         patch_simulator_association_diagnostics, task + "-association-diagnostics")
@@ -649,6 +673,7 @@ def main():
     parser.add_argument("--flutter-root", type=Path, default=Path(os.environ.get("FLUTTER_ROOT", "flutter")))
     parser.add_argument("--results", type=Path, default=Path(os.environ.get("FLUTTER_TEST_OUTPUTS_DIR", "test-results")))
     parser.add_argument("--link-diagnostics", action="store_true")
+    parser.add_argument("--only-task")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--extension-safe", action="store_true")
     parser.add_argument("--task", choices=(*BASELINE_TASKS, *SIMULATOR_TASKS))
@@ -664,7 +689,7 @@ def main():
         diagnostics(results)
         return 0
     if args.command == "plan":
-        plan_tasks(root, results, link_diagnostics=args.link_diagnostics)
+        plan_tasks(root, results, link_diagnostics=args.link_diagnostics, only_task=args.only_task)
         return 0
     os.environ["FLUTTER_TEST_OUTPUTS_DIR"] = str(results)
     if args.jobs < 1:

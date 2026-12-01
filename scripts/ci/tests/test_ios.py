@@ -553,6 +553,28 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
                     ios.run_devicelab(root, root, task, "Mac_arm64 " + task, simulator=True, policy=fixture_policy(root))
                 run.assert_not_called()
 
+    def test_targeted_ios_plan_keeps_only_the_official_module_job(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture_335_tasks(root)
+            policy = fixture_policy(root)
+            plan = ios.plan_tasks(root, root / "results", policy=policy, only_task="module_test_ios")
+            self.assertEqual(plan["simulator"]["include"], [])
+            self.assertEqual(plan["native"]["include"], [])
+            self.assertEqual([entry["source_target"] for entry in plan["baseline"]["include"]],
+                             ["Mac_arm64 module_test_ios"])
+            with self.assertRaisesRegex(ValueError, "does not schedule"):
+                ios.plan_tasks(root, root / "results", policy=policy, only_task="does_not_exist")
+
+    def test_module_xcode_patch_preserves_test_and_result_bundle(self):
+        before = "            resultBundlePath,\n            'test',\n            'COMPILER_INDEX_STORE_ENABLE=NO',\n"
+        after = ios.patch_module_ios_xcode_workers(before)
+        self.assertIn("            '-jobs',\n            '2',\n", after)
+        self.assertIn("'test',\n            'COMPILER_INDEX_STORE_ENABLE=NO'", after)
+        self.assertIn("resultBundlePath,", after)
+        self.assertEqual(ios.patch_module_ios_xcode_workers(after), after)
+        self.assertEqual(ios.patch_module_ios_xcode_workers(before * 2), before * 2)
+
     def test_baseline_preserves_upstream_modes_and_has_no_local_engine(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

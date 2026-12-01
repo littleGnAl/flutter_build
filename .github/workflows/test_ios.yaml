@@ -21,6 +21,10 @@ on:
         description: Run only the Universal Link and UIScene simulator jobs
         type: boolean
         default: false
+      only_task:
+        description: Optional exact iOS DeviceLab task to run
+        type: string
+        default: ''
   workflow_call:
     inputs:
       ci_policy_artifact:
@@ -43,6 +47,10 @@ on:
       link_diagnostics:
         type: boolean
         default: false
+
+      only_task:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -86,9 +94,11 @@ jobs:
         id: plan
         env:
           LINK_DIAGNOSTICS: ${{ inputs.link_diagnostics }}
+          ONLY_TASK: ${{ inputs.only_task }}
         run: |
           args=()
           if [[ "$LINK_DIAGNOSTICS" == true ]]; then args+=(--link-diagnostics); fi
+          if [[ -n "$ONLY_TASK" ]]; then args+=(--only-task "$ONLY_TASK"); fi
           python3 scripts/ci/ios.py plan --flutter-root flutter --results test-results "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
