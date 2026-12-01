@@ -243,32 +243,42 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
     }
 """
 
-    # Standalone XCTest re-registration can refresh AASA between a cold probe
-    # and the warm request. Perform the readiness polling with the actual warm
-    # system request, without relaunching the target or bypassing URL routing.
-    standalone_delivery = r"""    func appIsInBackground() -> Bool {
-      app.state == .runningBackground || app.state == .runningBackgroundSuspended
+    # XCTest may report stale Runner or Safari state while the OS is
+    # resolving associated domains. In a failing iOS 26.2 recording the system
+    # left Runner in the background without reporting Safari foreground, and
+    # swcd started fetching AASA only after the first real URL request.
+    standalone_delivery = r"""    let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+    func runnerIsForeground() -> Bool {
+      app.state == .runningForeground && settings.state != .runningForeground
     }
-    guard app.wait(for: .runningBackground, timeout: 5) || appIsInBackground() else {
-      XCTFail("The app did not enter the background before the warm Universal Link")
+    func backgroundRunner() -> Bool {
+      settings.activate()
+      return settings.wait(for: .runningForeground, timeout: 10)
+        && app.state != .notRunning
+    }
+    guard backgroundRunner() else {
+      XCTFail("Could not background the existing app before opening \(url)")
       return
     }
-    let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
     let deadline = ProcessInfo.processInfo.systemUptime + 240
     while true {
       XCUIDevice.shared.system.open(url)
-      if app.wait(for: .runningForeground, timeout: 10) {
+      let observationDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 10)
+      while !runnerIsForeground(), ProcessInfo.processInfo.systemUptime < observationDeadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+      }
+      // Once the OS brings Runner forward, the original Dart route assertion
+      // owns the result. Retrying here could hide a Flutter routing failure.
+      if runnerIsForeground() {
         break
       }
-      guard appIsInBackground(), safari.state == .runningForeground,
-        ProcessInfo.processInfo.systemUptime < deadline else {
-        XCTFail("The warm Universal Link did not foreground the app: \(url); app=\(app.state), Safari=\(safari.state)")
+      guard app.state != .notRunning, ProcessInfo.processInfo.systemUptime < deadline else {
+        XCTFail("iOS did not deliver the warm Universal Link: \(url); app=\(app.state), Settings=\(settings.state)")
         return
       }
-      print("Waiting for the warm Universal Link while the app remains in the background")
-      XCUIDevice.shared.press(.home)
-      guard appIsInBackground() else {
-        XCTFail("The app left the background while waiting for Universal Link association")
+      print("Waiting for iOS to deliver \(url) to the existing background app")
+      guard backgroundRunner() else {
+        XCTFail("Could not restore the background-app precondition for \(url)")
         return
       }
     }
@@ -280,7 +290,10 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
         if not link or body.count(launch) != 1 or link[0] + delivery not in body:
             return body
         if preserve_warm_process:
-            return body.replace(link[0] + delivery, link[0] + standalone_delivery, 1)
+            home = '    XCUIDevice.shared.press(.home)\n'
+            if body.count(home) != 1:
+                return body
+            return body.replace(home, '', 1).replace(link[0] + delivery, link[0] + standalone_delivery, 1)
         body = body.replace(link[0] + delivery, warm_delivery, 1)
         prepared = '    let app = XCUIApplication()\n' + link[0] + readiness + '\n    app.launch()\n'
         return body.replace(launch, prepared, 1)
