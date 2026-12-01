@@ -166,17 +166,8 @@ jobs:
           TASK: ${{ matrix.task }}
           SOURCE_TARGET: ${{ matrix.source_target }}
         run: |
-          status=0
-          for arm in keep relaunch; do
-            echo "::group::RCA arm $arm"
-            rc=0
-            FLUTTER_BUILD_RCA_ARM="$arm" python3 scripts/ci/ios_link_rca_once.py simulator \
-              --task "$TASK" --source-target "$SOURCE_TARGET" --results "test-results/$arm" || rc=$?
-            echo "RCA $arm exit code: $rc"
-            echo "::endgroup::"
-            (( rc == 0 )) || status=1
-          done
-          exit "$status"
+          python3 scripts/ci/ios_link_rca_once.py simulator \
+            --task "$TASK" --source-target "$SOURCE_TARGET" --results test-results/paired
       - name: Collect simulator diagnostics
         if: always()
         run: python3 scripts/ci/ios.py diagnostics

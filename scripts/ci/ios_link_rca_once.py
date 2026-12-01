@@ -22,16 +22,6 @@ def variant_task(source):
     patched = original_task(source)
     if patched == source:
         raise ValueError("Missing split build and test anchor in pinned DeviceLab task")
-    patched = replace_once(
-        patched,
-        "const String warmCase = 'RunnerUITests/RunnerUITests/testWarmStartUniversalLink';",
-        """final String? variant = Platform.environment['FLUTTER_BUILD_RCA_ARM'];
-            if (variant != 'keep' && variant != 'relaunch') {
-              throw StateError('Expected one RCA arm');
-            }
-            final String warmCase = 'RunnerUITests/RunnerUITests/'
-                '${variant == 'keep' ? 'testWarmStartUniversalLink' : 'testWarmStartUniversalLinkAfterRelaunch'}';""",
-    )
     first = patched.index("            if (!warmPassed)")
     last = patched.index("          } finally", first)
     return patched[:first] + "            return warmPassed;\n" + patched[last:]
@@ -42,71 +32,74 @@ def instrument_swift(source, *, preserve_warm_process=False):
         raise ValueError("Refusing to instrument a different fixture")
     method = r"(?ms)^  func testWarmStartUniversalLink\(\) throws \{\n.*?^  \}"
     body = r"""  func testWarmStartUniversalLink() throws {
-    try compareWarmDelivery(relaunch: false)
-  }
-
-  @MainActor
-  func testWarmStartUniversalLinkAfterRelaunch() throws {
-    try compareWarmDelivery(relaunch: true)
-  }
-
-  @MainActor
-  private func compareWarmDelivery(relaunch: Bool) throws {
     guard #available(iOS 16.4, *) else {
       throw XCTSkip("system.open(url) is only available on iOS 16.4+")
     }
-    let arm = relaunch ? "relaunch" : "keep"
+
     let app = XCUIApplication()
+    let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
     let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
     let probe = URL(string: "https://flutter-dashboard.appspot.com/invalid_cold")!
     let measured = URL(string: "https://flutter-dashboard.appspot.com/invalid_warm")!
+
     func mark(_ event: String) {
-      print("LINK_RCA arm=\(arm) t=\(Date().timeIntervalSince1970) \(event) app=\(app.state.rawValue) Safari=\(safari.state.rawValue)")
+      print("LINK_RCA t=\(Date().timeIntervalSince1970) \(event) app=\(app.state.rawValue) Settings=\(settings.state.rawValue) Safari=\(safari.state.rawValue)")
     }
+
+    func background(_ arm: String) -> Bool {
+      // Verify an independent foreground app. The Home gesture visibly
+      // succeeded in the previous xcresult even when XCTest missed Runner's
+      // exact Running Background state.
+      settings.activate()
+      let ready = settings.wait(for: .runningForeground, timeout: 10)
+      mark("\(arm).settingsForeground=\(ready)")
+      return ready
+    }
+
+    func open(_ url: URL, in arm: String) -> (foreground: Bool, route: Bool) {
+      mark("\(arm).open \(url.path)")
+      XCUIDevice.shared.system.open(url)
+      let foreground = app.wait(for: .runningForeground, timeout: 10)
+      mark("\(arm).foreground=\(foreground)")
+      guard foreground else { return (false, false) }
+      let route = app.staticTexts[url.absoluteString].waitForExistence(timeout: 10)
+      mark("\(arm).route=\(route)")
+      return (true, route)
+    }
+
     app.launch()
     XCTAssertTrue(app.staticTexts["Home Page"].waitForExistence(timeout: 10))
-    app.terminate()
-    XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
+    // One simulator and installation for both arms; cold app routing is
+    // independently covered by the unchanged canonical suite.
     let deadline = ProcessInfo.processInfo.systemUptime + 180
     var ready = false
     repeat {
-      mark("probe.open")
-      XCUIDevice.shared.system.open(probe)
-      if app.wait(for: .runningForeground, timeout: 5) {
-        ready = app.staticTexts[probe.absoluteString].waitForExistence(timeout: 10)
-        mark("probe.appForeground route=\(ready)")
-        break
-      }
-      mark("probe.noApp")
-      guard app.state == .notRunning, safari.state == .runningForeground else { break }
-      XCUIDevice.shared.press(.home)
+      XCTAssertTrue(background("probe"), "LINK_RCA inconclusive: Settings did not foreground")
+      let result = open(probe, in: "probe")
+      ready = result.route
+      // Retry only while the OS sent the link to Safari. If Runner got the
+      // URL but the Dart route is absent, that is a different failure.
+      if result.foreground || safari.state != .runningForeground { break }
     } while ProcessInfo.processInfo.systemUptime < deadline
-    XCTAssertTrue(ready, "LINK_RCA inconclusive: common cold system probe did not establish delivery")
+    XCTAssertTrue(ready, "LINK_RCA inconclusive: common system probe did not reach Dart")
     mark("commonBaseline")
 
-    // Keep the actual measured URL absent in both arms, so a stale route
-    // from the readiness probe cannot make the measured observation pass.
-    if relaunch {
-      mark("relaunch.begin")
-      app.terminate()
-      XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
-      app.launch()
-      XCTAssertTrue(app.staticTexts["Home Page"].waitForExistence(timeout: 10))
-      mark("relaunch.end")
-    }
     XCTAssertFalse(app.staticTexts[measured.absoluteString].exists)
-    XCUIDevice.shared.press(.home)
-    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) ||
-      app.state == .runningBackgroundSuspended)
-    mark("measured.open")
-    XCUIDevice.shared.system.open(measured)
-    let foreground = app.wait(for: .runningForeground, timeout: 10)
-    mark("measured.foreground=\(foreground)")
-    XCTAssertTrue(foreground, "LINK_RCA measured system request did not foreground Runner")
-    let route = app.staticTexts[measured.absoluteString].waitForExistence(timeout: 10)
-    mark("measured.route=\(route)")
-    XCTAssertTrue(route, "LINK_RCA measured URL did not reach the Dart fixture")
-    XCTAssertFalse(app.staticTexts["Home Page"].exists)
+    XCTAssertTrue(background("keep"), "LINK_RCA inconclusive: could not background keep arm")
+    let keep = open(measured, in: "keep")
+
+    mark("relaunch.begin")
+    app.terminate()
+    XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
+    app.launch()
+    XCTAssertTrue(app.staticTexts["Home Page"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.staticTexts[measured.absoluteString].exists)
+    mark("relaunch.end")
+    XCTAssertTrue(background("relaunch"), "LINK_RCA inconclusive: could not background relaunch arm")
+    let relaunch = open(measured, in: "relaunch")
+
+    mark("comparison keep=\(keep) relaunch=\(relaunch)")
+    XCTAssertTrue(keep.route && relaunch.route, "LINK_RCA keep=\(keep), relaunch=\(relaunch)")
   }"""
     if len(re.findall(method, source)) != 1:
         raise ValueError("Missing pinned warm case")
