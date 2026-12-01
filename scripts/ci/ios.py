@@ -255,6 +255,70 @@ def patch_warm_universal_link_delivery(content):
     return re.sub(test, patch, content, count=1)
 
 
+def patch_simulator_association_diagnostics(content):
+    """Collect logs inside the test's simulator before DeviceLab destroys it."""
+    anchor = "Future<void> removeIOSSimulator(String? deviceId) async {"
+    marker = "    // flutter_build: capture association diagnostics before teardown."
+    if marker in content or content.count(anchor) != 1:
+        return content
+    opening = anchor + "\n  if (deviceId != null && deviceId != '') {"
+    if opening not in content:
+        return content
+    instrumentation = r"""
+    // flutter_build: capture association diagnostics before teardown.
+    final String? logDirectory = Platform.environment['FLUTTER_LOGS_DIR'];
+    if (logDirectory != null) {
+      try {
+        final ProcessResult association = await Process.run('xcrun', <String>[
+          'simctl', 'spawn', deviceId, 'log', 'show', '--style', 'compact',
+          '--info', '--debug', '--last', '60m', '--predicate',
+          '(subsystem == "com.apple.swc" AND '
+              '(eventMessage CONTAINS[c] "flutter-dashboard" OR '
+              'eventMessage CONTAINS[c] "experimental0")) OR '
+              '(eventMessage CONTAINS[c] "Timeout waiting for first frame when launching a URL.")',
+        ]).timeout(const Duration(seconds: 30));
+        final File output = File(path.join(logDirectory, 'simulator-association-$deviceId.log'));
+        output.writeAsStringSync(
+          'xcrun exit: ${association.exitCode}\n${association.stdout}\n${association.stderr}\n',
+        );
+        final ProcessResult container = await Process.run('xcrun', <String>[
+          'simctl', 'get_app_container', deviceId, 'com.google.experimental0.dev', 'app',
+        ]).timeout(const Duration(seconds: 10));
+        if (container.exitCode == 0) {
+          final ProcessResult signing = await Process.run('codesign', <String>[
+            '-d', '--entitlements', ':-', (container.stdout as String).trim(),
+          ]).timeout(const Duration(seconds: 10));
+          File(path.join(logDirectory, 'simulator-entitlements-$deviceId.log')).writeAsStringSync(
+            'codesign exit: ${signing.exitCode}\n${signing.stdout}\n${signing.stderr}\n',
+          );
+        }
+      } catch (error) {
+        print('Could not collect simulator association diagnostics: $error');
+      }
+    }"""
+    return content.replace(opening, opening + instrumentation, 1)
+
+
+def await_simulator_teardown(content):
+    return content.replace("unawaited(removeIOSSimulator(simulatorDeviceId));",
+                           "await removeIOSSimulator(simulatorDeviceId);", 1)
+
+
+def normalize_result_zip_names(results):
+    """Make DeviceLab's ISO-timestamped archives legal upload-artifact paths."""
+    for original in sorted(results.glob("*.zip")):
+        if ":" not in original.name or not original.is_file():
+            continue
+        stem = original.stem.replace(":", "-")
+        candidate = original.with_name(stem + original.suffix)
+        index = 2
+        while candidate.exists():
+            candidate = original.with_name(f"{stem}-{index}{original.suffix}")
+            index += 1
+        original.rename(candidate)
+        print(f"Renamed DeviceLab result archive: {candidate.name}", flush=True)
+
+
 def scenario_working_directory(src, shell):
     # Older wrappers invoke this Dart path relative to the working directory;
     # newer wrappers use $SCRIPT_DIR and remain runnable from engine/src.
@@ -448,13 +512,20 @@ def coverage_summary(tasks, unavailable):
                 output.write("- `" + item["task"] + "`: " + item["reason"] + "\n")
 
 
-def plan_tasks(root, results, policy=None):
+def plan_tasks(root, results, policy=None, *, link_diagnostics=False):
     policy = policy or Policy.load(root)
     unavailable = []
     simulator = task_entries(root, SIMULATOR_TASKS, simulator=True, unavailable=unavailable, policy=policy)
-    baseline = task_entries(root, BASELINE_TASKS, unavailable=unavailable, policy=policy)
+    if link_diagnostics:
+        simulator = [entry for entry in simulator if entry["task"] in UNIVERSAL_LINK_TEST_SOURCES]
+        missing = set(UNIVERSAL_LINK_TEST_SOURCES) - {entry["task"] for entry in simulator}
+        if missing:
+            raise ValueError("Selected Flutter policy does not schedule: " + ", ".join(sorted(missing)))
+    baseline = [] if link_diagnostics else task_entries(
+        root, BASELINE_TASKS, unavailable=unavailable, policy=policy)
     plan = {"simulator": {"include": simulator}, "baseline": {"include": baseline},
-            "native": native_matrix(root, policy), "unavailable": unavailable}
+            "native": {"include": []} if link_diagnostics else native_matrix(root, policy),
+            "unavailable": unavailable}
     results.mkdir(parents=True, exist_ok=True)
     (results / "ios-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     coverage_summary([entry["source_target"] for entry in [*simulator, *baseline]], unavailable)
@@ -505,15 +576,24 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         }:
             apply_patch(directory / "bin/tasks" / (task + ".dart"),
                         patch_config_only_codesigning, task + "-config-only")
+        if simulator and task in UNIVERSAL_LINK_TEST_SOURCES:
+            apply_patch(directory / "lib/framework/ios.dart",
+                        patch_simulator_association_diagnostics, task + "-association-diagnostics")
+            if task == "uiscene_plugin_lifecycle_test_ios":
+                apply_patch(directory / "bin/tasks" / (task + ".dart"),
+                            await_simulator_teardown, task + "-await-teardown")
         if simulator:
             for relative in UNIVERSAL_LINK_TEST_SOURCES.get(task, ()):
                 path = root / "dev/integration_tests" / relative
                 apply_patch(path, patch_warm_universal_link_delivery,
                             task + "-" + path.stem + "-warm-universal-link")
-        code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
-                    "--results-file", str(results / (task + "-devicelab.json"))],
-                   cwd=directory, log=results / (task + ".log"),
-                   env={**os.environ, "FLUTTER_LOGS_DIR": str(results.resolve())}, check=False)
+        try:
+            code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
+                        "--results-file", str(results / (task + "-devicelab.json"))],
+                       cwd=directory, log=results / (task + ".log"),
+                       env={**os.environ, "FLUTTER_LOGS_DIR": str(results.resolve())}, check=False)
+        finally:
+            normalize_result_zip_names(results)
     (results / "results.json").write_text(json.dumps({task: code}, indent=2) + "\n")
     return int(bool(code))
 
@@ -568,6 +648,7 @@ def main():
     parser.add_argument("command", choices=("select-xcode", "native", "simulator", "baseline", "diagnostics", "plan"))
     parser.add_argument("--flutter-root", type=Path, default=Path(os.environ.get("FLUTTER_ROOT", "flutter")))
     parser.add_argument("--results", type=Path, default=Path(os.environ.get("FLUTTER_TEST_OUTPUTS_DIR", "test-results")))
+    parser.add_argument("--link-diagnostics", action="store_true")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--extension-safe", action="store_true")
     parser.add_argument("--task", choices=(*BASELINE_TASKS, *SIMULATOR_TASKS))
@@ -583,7 +664,7 @@ def main():
         diagnostics(results)
         return 0
     if args.command == "plan":
-        plan_tasks(root, results)
+        plan_tasks(root, results, link_diagnostics=args.link_diagnostics)
         return 0
     os.environ["FLUTTER_TEST_OUTPUTS_DIR"] = str(results)
     if args.jobs < 1:

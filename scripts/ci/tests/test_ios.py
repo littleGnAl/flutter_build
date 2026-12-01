@@ -125,6 +125,28 @@ await testWithNewIOSSimulator(
 
 
 class IOSCITests(unittest.TestCase):
+    def test_normalize_result_zip_names_preserves_both_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory)
+            (results / "failure-21:44.zip").write_bytes(b"captured")
+            (results / "failure-21-44.zip").write_bytes(b"existing")
+            (results / "unrelated:file.log").write_text("untouched")
+            ios.normalize_result_zip_names(results)
+            self.assertEqual((results / "failure-21-44.zip").read_bytes(), b"existing")
+            self.assertEqual((results / "failure-21-44-2.zip").read_bytes(), b"captured")
+            self.assertFalse((results / "failure-21:44.zip").exists())
+            self.assertTrue((results / "unrelated:file.log").is_file())
+
+    def test_association_diagnostics_run_before_teardown_and_are_idempotent(self):
+        source = ("Future<void> removeIOSSimulator(String? deviceId) async {\n"
+                  "  if (deviceId != null && deviceId != '') {\n"
+                  "    shutdown(deviceId);\n  }\n}\n")
+        result = ios.patch_simulator_association_diagnostics(source)
+        self.assertIn("'simctl', 'spawn', deviceId", result)
+        self.assertIn("'com.google.experimental0.dev', 'app'", result)
+        self.assertLess(result.index("Process.run"), result.index("shutdown(deviceId)"))
+        self.assertEqual(ios.patch_simulator_association_diagnostics(result), result)
+
     def test_warm_universal_link_waits_for_real_system_delivery(self):
         before = """class RunnerUITests: XCTestCase {
   func testWarmStartUniversalLink() throws {
