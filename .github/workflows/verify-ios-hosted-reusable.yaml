@@ -1,4 +1,4 @@
-name: Temporary iOS hosted runner comparison
+name: Temporary iOS Universal Link RCA
 
 on:
   workflow_call:
@@ -134,8 +134,8 @@ jobs:
     name: Simulator (${{ matrix.source_target }}, baseline Engine)
     needs: resolve
     if: needs.resolve.outputs.has-simulator == 'true'
-    runs-on: macos-26
-    timeout-minutes: 360
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -161,11 +161,22 @@ jobs:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
           engine: 'false'
-      - name: Run the official simulator task on its declared CPU
+      - name: Compare system Universal Link routing with and without relaunch
         env:
           TASK: ${{ matrix.task }}
           SOURCE_TARGET: ${{ matrix.source_target }}
-        run: python3 scripts/ci/ios.py simulator --task "$TASK" --source-target "$SOURCE_TARGET"
+        run: |
+          status=0
+          for arm in keep relaunch; do
+            echo "::group::RCA arm $arm"
+            rc=0
+            FLUTTER_BUILD_RCA_ARM="$arm" python3 scripts/ci/ios_link_rca_once.py simulator \
+              --task "$TASK" --source-target "$SOURCE_TARGET" --results "test-results/$arm" || rc=$?
+            echo "RCA $arm exit code: $rc"
+            echo "::endgroup::"
+            (( rc == 0 )) || status=1
+          done
+          exit "$status"
       - name: Collect simulator diagnostics
         if: always()
         run: python3 scripts/ci/ios.py diagnostics

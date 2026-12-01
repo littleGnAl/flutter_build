@@ -1,4 +1,4 @@
-name: Verify standalone iOS Universal Link
+name: Diagnose standalone iOS Universal Link
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
@@ -13,5 +13,5 @@ jobs:
       flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
       xcode_version: '26.3'
       only_task: ios_universal_link_test
-# Compare the same arm64/Xcode test on macos-26 after two unassigned macos-15 jobs.
+# Controlled comparison on the canonical Apple Silicon runner; fresh simulator per arm.
 
