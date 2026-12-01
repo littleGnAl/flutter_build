@@ -185,6 +185,9 @@ jobs:
           flutter_repo: ${{ inputs.flutter_repo }}
           flutter_sha: ${{ needs.resolve.outputs.sha }}
           engine: 'false'
+      - name: Diagnose Universal Link association endpoints
+        if: matrix.task == 'ios_universal_link_test'
+        run: python3 scripts/ci/ios_association.py --results test-results/aasa
       - name: Run the official simulator task on its declared CPU
         env:
           TASK: ${{ matrix.task }}

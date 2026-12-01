@@ -2,7 +2,12 @@ name: Verify iOS Universal Link candidate
 on:
   push:
     branches: [littlegnal/fix-flutter-ci-bootstrap]
-    paths: ['.github/workflows/verify-ios-links-candidate.yaml']
+    paths:
+      - '.github/workflows/verify-ios-links-candidate.yaml'
+      - '.github/workflows/test_ios.yaml'
+      - 'scripts/ci/ios.py'
+      - 'scripts/ci/ios_association.py'
+      - 'scripts/ci/tests/test_ios*.py'
 permissions:
   contents: read
 jobs:

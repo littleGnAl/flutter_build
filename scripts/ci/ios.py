@@ -318,9 +318,8 @@ def patch_simulator_association_diagnostics(content):
         final ProcessResult association = await Process.run('xcrun', <String>[
           'simctl', 'spawn', deviceId, 'log', 'show', '--style', 'compact',
           '--info', '--debug', '--last', '60m', '--predicate',
-          '(subsystem == "com.apple.swc" AND '
-              '(eventMessage CONTAINS[c] "flutter-dashboard" OR '
-              'eventMessage CONTAINS[c] "experimental0")) OR '
+          // Request completion and TLS failures often omit the domain name.
+          '(process == "swcd" OR process == "trustd" OR process == "nsurlsessiond") OR '
               '(eventMessage CONTAINS[c] "Timeout waiting for first frame when launching a URL.")',
         ]).timeout(const Duration(seconds: 30));
         final File output = File(path.join(logDirectory, 'simulator-association-$deviceId.log'));
