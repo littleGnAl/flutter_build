@@ -299,6 +299,15 @@ def patch_simulator_association_diagnostics(content):
     return content.replace(opening, opening + instrumentation, 1)
 
 
+def patch_standalone_universal_link_use_cdn(content):
+    """Use Apple's normal public AASA route instead of simulator developer mode."""
+    normal = "<string>applinks:flutter-dashboard.appspot.com</string>"
+    developer = "<string>applinks:flutter-dashboard.appspot.com?mode=developer</string>"
+    if content.count(normal) != 1 or content.count(developer) != 1:
+        return content
+    return re.sub(r"(?m)^[ \t]*" + re.escape(developer) + r"[ \t]*\r?\n", "", content, count=1)
+
+
 def patch_standalone_universal_link_prewarm(content):
     """Start AASA discovery on the exact simulator before unmodified XCTest assertions."""
     anchor = """          return runXcodeTests(
@@ -670,6 +679,8 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         if simulator and task == "ios_universal_link_test":
             apply_patch(directory / "bin/tasks" / (task + ".dart"),
                         patch_standalone_universal_link_prewarm, task + "-prewarm")
+            entitlement_path = root / "dev/integration_tests/ios_universal_link/ios/Runner/Runner.entitlements"
+            apply_patch(entitlement_path, patch_standalone_universal_link_use_cdn, task + "-aasa-route")
         if simulator and task in UNIVERSAL_LINK_TEST_SOURCES:
             apply_patch(directory / "lib/framework/ios.dart",
                         patch_simulator_association_diagnostics, task + "-association-diagnostics")

@@ -6,6 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
+  aasa-endpoints:
+    name: Observe public AASA endpoints (diagnostic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Check current Apple CDN and origin responses
+        run: |
+          for url in https://app-site-association.cdn-apple.com/a/v1/flutter-dashboard.appspot.com https://flutter-dashboard.appspot.com/.well-known/apple-app-site-association; do
+            curl --silent --show-error --max-time 15 --output /tmp/aasa.json --write-out '%{url_effective} HTTP %{http_code}\n' "$url" || continue
+            python3 -c 'import json; print(json.dumps(json.load(open("/tmp/aasa.json")).get("applinks", {}))[:1000])' || true
+          done
   ios:
     uses: ./.github/workflows/test_ios.yaml
     with:

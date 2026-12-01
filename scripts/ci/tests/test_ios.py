@@ -553,6 +553,16 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
                     ios.run_devicelab(root, root, task, "Mac_arm64 " + task, simulator=True, policy=fixture_policy(root))
                 run.assert_not_called()
 
+    def test_standalone_link_prefers_normal_public_aasa_route(self):
+        standard = "<string>applinks:flutter-dashboard.appspot.com</string>"
+        developer = "<string>applinks:flutter-dashboard.appspot.com?mode=developer</string>"
+        other = "<string>applinks:example.com?mode=developer</string>"
+        both = f"\t{standard}\n\t{developer}\n\t{other}\n"
+        patched = ios.patch_standalone_universal_link_use_cdn(both)
+        self.assertEqual(patched, f"\t{standard}\n\t{other}\n")
+        self.assertEqual(ios.patch_standalone_universal_link_use_cdn(patched), patched)
+        self.assertEqual(ios.patch_standalone_universal_link_use_cdn(developer), developer)
+
     def test_standalone_link_preinstalls_on_same_simulator_before_testing(self):
         before = """import 'dart:async';
           return runXcodeTests(
