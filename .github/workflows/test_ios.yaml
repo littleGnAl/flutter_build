@@ -17,6 +17,10 @@ on:
         description: Installed Xcode version; empty selects newest stable image installation
         type: string
         default: ''
+      link_diagnostics:
+        description: Run only the Universal Link and UIScene simulator jobs
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       ci_policy_artifact:
@@ -36,6 +40,9 @@ on:
       xcode_version:
         type: string
         default: ''
+      link_diagnostics:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,7 +84,12 @@ jobs:
           artifact-name: official-ci-policy-ios-${{ steps.resolve.outputs.sha }}
       - name: Plan tasks available in the selected Flutter revision
         id: plan
-        run: python3 scripts/ci/ios.py plan --flutter-root flutter --results test-results
+        env:
+          LINK_DIAGNOSTICS: ${{ inputs.link_diagnostics }}
+        run: |
+          args=()
+          if [[ "$LINK_DIAGNOSTICS" == true ]]; then args+=(--link-diagnostics); fi
+          python3 scripts/ci/ios.py plan --flutter-root flutter --results test-results "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

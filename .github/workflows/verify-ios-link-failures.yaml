@@ -1,0 +1,20 @@
+name: Verify the two iOS link failures
+
+on:
+  push:
+    branches:
+      - littlegnal/verify-ios-link-failures
+    paths:
+      - '.github/workflows/verify-ios-link-failures.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    uses: ./.github/workflows/test_ios.yaml
+    with:
+      flutter_repo: littleGnAl/flutter
+      flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+      xcode_version: '26.3'
+      link_diagnostics: true
