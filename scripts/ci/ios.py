@@ -243,44 +243,87 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
     }
 """
 
-    # XCTest may report stale Runner or Safari state while the OS is
-    # resolving associated domains. In a failing iOS 26.2 recording the system
-    # left Runner in the background without reporting Safari foreground, and
-    # swcd started fetching AASA only after the first real URL request.
+    # Establish association after XCTest installs the target. This fixture
+    # only succeeds when a real system URL request launches the stopped app
+    # and the probe reaches Dart; it never writes OS approval or AASA caches.
+    standalone_readiness = r"""    let associationProbe = URL(string: "https://flutter-dashboard.appspot.com/invalid_cold")!
+    if app.state != .notRunning {
+      app.terminate()
+    }
+    guard app.wait(for: .notRunning, timeout: 10) else {
+      XCTFail("Universal Link fixture could not stop Runner before the system probe")
+      return
+    }
+    let associationDeadline = ProcessInfo.processInfo.systemUptime + 600
+    var associationReady = false
+    while ProcessInfo.processInfo.systemUptime < associationDeadline {
+      // A previous asynchronous request can launch Runner after an observation
+      // window. Observe that delivery rather than opening another URL over it.
+      if app.state == .notRunning {
+        XCUIDevice.shared.system.open(associationProbe)
+      }
+      let probeDeadline = min(associationDeadline, ProcessInfo.processInfo.systemUptime + 10)
+      var observedLaunch = false
+      var probeForeground = false
+      repeat {
+        switch app.state {
+        case .notRunning:
+          break
+        case .runningBackground, .runningBackgroundSuspended:
+          observedLaunch = true
+        case .runningForeground:
+          observedLaunch = true
+          probeForeground = true
+        default:
+          XCTFail("Universal Link fixture could not determine Runner's state after the system probe")
+          return
+        }
+        if probeForeground { break }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+      } while ProcessInfo.processInfo.systemUptime < probeDeadline
+      if probeForeground {
+        let routeTimeout = max(0, min(10, associationDeadline - ProcessInfo.processInfo.systemUptime))
+        guard app.staticTexts[associationProbe.absoluteString].waitForExistence(timeout: routeTimeout) else {
+          XCTFail("System delivered the association probe to Runner, but its exact Dart route was missing; refusing to retry")
+          return
+        }
+        associationReady = true
+        break
+      }
+      // Once Runner starts, a crash or failure to foreground is an app-delivery
+      // failure. Retry only while the system has never started the target.
+      guard !observedLaunch, app.state == .notRunning else {
+        XCTFail("System started Runner for the association probe, but it did not stay in the foreground; refusing to retry")
+        return
+      }
+      print("Waiting for system Universal Link association; Runner remains stopped")
+    }
+    guard associationReady else {
+      XCTFail("Universal Link fixture timed out after 600 seconds without system delivery to Runner")
+      return
+    }
+    app.terminate()
+    guard app.wait(for: .notRunning, timeout: 10) else {
+      XCTFail("Universal Link fixture could not reset Runner after the successful probe")
+      return
+    }
+"""
     standalone_delivery = r"""    let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-    func runnerIsForeground() -> Bool {
-      app.state == .runningForeground && settings.state != .runningForeground
-    }
-    func backgroundRunner() -> Bool {
-      settings.activate()
-      return settings.wait(for: .runningForeground, timeout: 10)
-        && app.state != .notRunning
-    }
-    guard backgroundRunner() else {
+    settings.activate()
+    guard settings.wait(for: .runningForeground, timeout: 10), app.state != .notRunning else {
       XCTFail("Could not background the existing app before opening \(url)")
       return
     }
-    let deadline = ProcessInfo.processInfo.systemUptime + 240
-    while true {
-      XCUIDevice.shared.system.open(url)
-      let observationDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 10)
-      while !runnerIsForeground(), ProcessInfo.processInfo.systemUptime < observationDeadline {
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
-      }
-      // Once the OS brings Runner forward, the original Dart route assertion
-      // owns the result. Retrying here could hide a Flutter routing failure.
-      if runnerIsForeground() {
-        break
-      }
-      guard app.state != .notRunning, ProcessInfo.processInfo.systemUptime < deadline else {
-        XCTFail("iOS did not deliver the warm Universal Link: \(url); app=\(app.state), Settings=\(settings.state)")
-        return
-      }
-      print("Waiting for iOS to deliver \(url) to the existing background app")
-      guard backgroundRunner() else {
-        XCTFail("Could not restore the background-app precondition for \(url)")
-        return
-      }
+    // This is the one measured warm request. Do not retry a routing failure.
+    XCUIDevice.shared.system.open(url)
+    let foregroundDeadline = ProcessInfo.processInfo.systemUptime + 10
+    while (app.state != .runningForeground || settings.state == .runningForeground),
+      ProcessInfo.processInfo.systemUptime < foregroundDeadline {
+      RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
+    }
+    guard app.state == .runningForeground, settings.state != .runningForeground else {
+      XCTFail("The single warm Universal Link did not foreground Runner: \(url)")
+      return
     }
 """
 
@@ -293,7 +336,9 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
             home = '    XCUIDevice.shared.press(.home)\n'
             if body.count(home) != 1:
                 return body
-            return body.replace(home, '', 1).replace(link[0] + delivery, link[0] + standalone_delivery, 1)
+            prepared = '    let app = XCUIApplication()\n' + standalone_readiness + '\n    app.launch()\n'
+            body = body.replace(launch, prepared, 1).replace(home, '', 1)
+            return body.replace(link[0] + delivery, link[0] + standalone_delivery, 1)
         body = body.replace(link[0] + delivery, warm_delivery, 1)
         prepared = '    let app = XCUIApplication()\n' + link[0] + readiness + '\n    app.launch()\n'
         return body.replace(launch, prepared, 1)
@@ -326,6 +371,12 @@ def patch_simulator_association_diagnostics(content):
         output.writeAsStringSync(
           'xcrun exit: ${association.exitCode}\n${association.stdout}\n${association.stderr}\n',
         );
+        // Keep the association timeline available even if artifact download fails.
+        for (final String line in '${association.stdout}'.split('\n')) {
+          if (line.contains('swcd') || line.contains('Timeout waiting for first frame')) {
+            print(line);
+          }
+        }
         final ProcessResult container = await Process.run('xcrun', <String>[
           'simctl', 'get_app_container', deviceId, 'com.google.experimental0.dev', 'app',
         ]).timeout(const Duration(seconds: 10));
@@ -354,7 +405,7 @@ def patch_standalone_universal_link_use_cdn(content):
 
 
 def patch_standalone_universal_link_prewarm(content):
-    """Install on the exact simulator to start AASA discovery before XCTest."""
+    """Install on the exact simulator before XCTest checks system link readiness."""
     anchor = """          return runXcodeTests(
             platformDirectory: iosDir,
             destination: 'id=$deviceId',
@@ -388,9 +439,9 @@ def patch_standalone_universal_link_prewarm(content):
                 'Debug-iphonesimulator', 'Runner.app');
             await exec('xcrun', <String>['simctl', 'bootstatus', deviceId, '-b']);
             await exec('xcrun', <String>['simctl', 'install', deviceId, app]);
-            // Installing starts iOS's associated-domain lookup. Do not open
-            // the URL here: a preflight request can time out before XCTest and
-            // is not needed for the actual warm delivery assertion.
+            // Install on the simulator used by XCTest. Installation alone
+            // does not prove association; the warm test's readiness fixture
+            // verifies real system delivery before measuring the warm link.
 
             const String warmCase = 'RunnerUITests/RunnerUITests/testWarmStartUniversalLink';
             final bool warmPassed = await runXcodeTests(

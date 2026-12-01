@@ -108,7 +108,8 @@ def main():
     parser.add_argument("--results", required=True, type=Path)
     args = parser.parse_args()
     try:
-        diagnose(args.results)
+        report = diagnose(args.results)
+        print(json.dumps(report, indent=2), flush=True)
     except Exception as error:
         # In particular, a failed artifact write must not replace the test result.
         print(f"Could not save AASA diagnostics: {type(error).__name__}", flush=True)

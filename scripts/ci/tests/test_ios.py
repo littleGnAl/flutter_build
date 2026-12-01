@@ -173,23 +173,6 @@ class IOSCITests(unittest.TestCase):
         self.assertIn('systemUptime + 120', after)
         self.assertIn('app.terminate()\n        break', readiness)
 
-        standalone = ios.patch_warm_universal_link_delivery(before, preserve_warm_process=True)
-        warm_only = standalone.split('  func testWarmStartUniversalLink', 1)[1].split(
-            '  func testWarmStartCustomScheme', 1)[0]
-        self.assertEqual(warm_only.count('app.launch()'), 1)
-        self.assertNotIn('app.terminate()', warm_only)
-        self.assertNotIn('app.activate()', warm_only)
-        self.assertIn('systemUptime + 240', warm_only)
-        self.assertIn('settings.wait(for: .runningForeground', warm_only)
-        self.assertIn('guard app.state != .notRunning', warm_only)
-        self.assertIn('app.state == .runningForeground && settings.state != .runningForeground', warm_only)
-        self.assertNotIn('XCUIDevice.shared.press(.home)', warm_only)
-        self.assertNotIn('safari.state', warm_only)
-        self.assertLess(warm_only.index('if runnerIsForeground()'), warm_only.index('guard app.state != .notRunning'))
-        self.assertEqual(warm_only.count('guard backgroundRunner() else'), 2)
-        self.assertLess(warm_only.index('while true'), warm_only.index('XCUIDevice.shared.system.open(url)'))
-        self.assertEqual(ios.patch_warm_universal_link_delivery(
-            standalone, preserve_warm_process=True), standalone)
         measured, custom_scheme = warm.split('  func testWarmStartCustomScheme', 1)
         self.assertEqual(measured.count('XCUIDevice.shared.system.open(url)'), 1)
         self.assertIn('app.wait(for: .runningBackground', measured)
@@ -200,6 +183,87 @@ class IOSCITests(unittest.TestCase):
         self.assertEqual(ios.patch_warm_universal_link_delivery(after), after)
         unrelated = before.replace('flutter-dashboard.appspot.com', 'example.org')
         self.assertEqual(ios.patch_warm_universal_link_delivery(unrelated), unrelated)
+
+    def test_standalone_link_readiness_precedes_one_real_warm_request(self):
+        before = """class RunnerUITests: XCTestCase {
+  func testColdStartUniversalLink() throws {
+    app.open(coldUniversalLink)
+    XCTAssertTrue(coldUniversalRoute.exists)
+  }
+  func testColdStartCustomScheme() throws {
+    app.open(coldCustomScheme)
+    XCTAssertTrue(coldCustomRoute.exists)
+  }
+  func testWarmStartUniversalLink() throws {
+    let app = XCUIApplication()
+    app.launch()
+    XCTAssertTrue(app.staticTexts["Home Page"].waitForExistence(timeout: 10))
+    XCUIDevice.shared.press(.home)
+    let url = URL(string: "https://flutter-dashboard.appspot.com/invalid_warm")!
+    XCUIDevice.shared.system.open(url)
+    XCTAssertTrue(app.staticTexts[url.absoluteString].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.staticTexts["Home Page"].exists)
+  }
+  func testWarmStartCustomScheme() throws {
+    app.launch()
+    XCUIDevice.shared.press(.home)
+    XCUIDevice.shared.system.open(customScheme)
+    XCTAssertTrue(warmCustomRoute.exists)
+  }
+}
+"""
+        after = ios.patch_warm_universal_link_delivery(before, preserve_warm_process=True)
+        prefix, target = after.split('  func testWarmStartUniversalLink', 1)
+        target, suffix = target.split('  func testWarmStartCustomScheme', 1)
+        self.assertEqual(prefix, before.split('  func testWarmStartUniversalLink', 1)[0])
+        self.assertEqual(suffix, before.split('  func testWarmStartCustomScheme', 1)[1])
+        self.assertEqual(target.count('app.launch()'), 1)
+        fixture, measured = target.split('    app.launch()\n', 1)
+        self.assertIn('https://flutter-dashboard.appspot.com/invalid_cold', fixture)
+        self.assertIn('guard app.wait(for: .notRunning, timeout: 10)', fixture)
+        self.assertIn('if app.state == .notRunning {\n        XCUIDevice.shared.system.open(associationProbe)', fixture)
+        self.assertIn('app.staticTexts[associationProbe.absoluteString].waitForExistence', fixture)
+        self.assertLess(fixture.index('guard associationReady else'), fixture.rindex('app.terminate()'))
+        self.assertLess(fixture.rindex('app.terminate()'), fixture.rindex('app.wait(for: .notRunning'))
+        self.assertNotIn('settings', fixture)
+        self.assertNotIn('app.activate()', target)
+        self.assertNotIn('app.open(', target)
+        self.assertNotIn('XCUIDevice.shared.press(.home)', target)
+        self.assertNotIn('app.terminate()', measured)
+        self.assertEqual(measured.count('settings.activate()'), 1)
+        self.assertEqual(measured.count('XCUIDevice.shared.system.open(url)'), 1)
+        self.assertLess(measured.index('settings.wait(for: .runningForeground'),
+                        measured.index('XCUIDevice.shared.system.open(url)'))
+        self.assertLess(measured.index('XCUIDevice.shared.system.open(url)'), measured.index('while '))
+        original_assertions = before.split('    XCUIDevice.shared.system.open(url)\n', 1)[1].split(
+            '  func testWarmStartCustomScheme', 1)[0]
+        self.assertTrue(measured.endswith(original_assertions))
+        self.assertEqual(ios.patch_warm_universal_link_delivery(
+            after, preserve_warm_process=True), after)
+
+    def test_standalone_link_fixture_refuses_retry_after_observed_launch(self):
+        before = """  func testWarmStartUniversalLink() throws {
+    let app = XCUIApplication()
+    app.launch()
+    XCUIDevice.shared.press(.home)
+    let url = URL(string: "https://flutter-dashboard.appspot.com/invalid_warm")!
+    XCUIDevice.shared.system.open(url)
+  }
+"""
+        after = ios.patch_warm_universal_link_delivery(before, preserve_warm_process=True)
+        fixture = after.split('    app.launch()\n', 1)[0]
+        self.assertIn('systemUptime + 600', fixture)
+        self.assertIn('while ProcessInfo.processInfo.systemUptime < associationDeadline', fixture)
+        self.assertIn('case .runningBackground, .runningBackgroundSuspended:\n          observedLaunch = true', fixture)
+        self.assertIn('case .runningForeground:\n          observedLaunch = true', fixture)
+        self.assertIn('guard !observedLaunch, app.state == .notRunning else {\n'
+                      '        XCTFail("System started Runner for the association probe, but it did not stay in the foreground; refusing to retry")\n'
+                      '        return', fixture)
+        self.assertIn('XCTFail("System delivered the association probe to Runner, but its exact Dart route was missing; refusing to retry")\n'
+                      '          return', fixture)
+        self.assertLess(fixture.index('guard !observedLaunch'), fixture.index('print("Waiting for system'))
+        self.assertIn('XCTFail("Universal Link fixture timed out after 600 seconds without system delivery to Runner")\n'
+                      '      return', fixture)
 
     def test_local_flags_remove_remote_options_and_values(self):
         flags = ios.local_gn_flags([
