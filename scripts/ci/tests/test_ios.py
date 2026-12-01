@@ -553,6 +553,26 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
                     ios.run_devicelab(root, root, task, "Mac_arm64 " + task, simulator=True, policy=fixture_policy(root))
                 run.assert_not_called()
 
+    def test_standalone_link_preinstalls_on_same_simulator_before_testing(self):
+        before = """import 'dart:async';
+          return runXcodeTests(
+            platformDirectory: iosDir,
+            destination: 'id=$deviceId',
+            testName: projectName,
+            configuration: 'Debug',
+            skipCodesign: true,
+          );"""
+        after = ios.patch_standalone_universal_link_prewarm(before)
+        self.assertIn("import 'dart:io';", after)
+        self.assertEqual(after.count("destination: 'id=$deviceId'"), 2)
+        self.assertEqual(after.count("extraOptions: buildOptions"), 2)
+        self.assertIn("'-parallel-testing-enabled', 'NO'", after)
+        self.assertLess(after.index('build-for-testing'), after.index("'install'"))
+        self.assertLess(after.index("'install'"), after.index("'openurl'"))
+        self.assertLess(after.index("'openurl'"), after.index("test-without-building"))
+        self.assertNotIn('only-testing', after)
+        self.assertEqual(ios.patch_standalone_universal_link_prewarm(after), after)
+
     def test_targeted_ios_plan_keeps_only_the_official_module_job(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

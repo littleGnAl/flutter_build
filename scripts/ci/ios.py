@@ -299,6 +299,73 @@ def patch_simulator_association_diagnostics(content):
     return content.replace(opening, opening + instrumentation, 1)
 
 
+def patch_standalone_universal_link_prewarm(content):
+    """Start AASA discovery on the exact simulator before unmodified XCTest assertions."""
+    anchor = """          return runXcodeTests(
+            platformDirectory: iosDir,
+            destination: 'id=$deviceId',
+            testName: projectName,
+            configuration: 'Debug',
+            skipCodesign: true,
+          );"""
+    if content.count(anchor) != 1:
+        return content
+    replacement = """          final Directory buildDirectory =
+              Directory.systemTemp.createTempSync('flutter_universal_link_build.');
+          final List<String> buildOptions = <String>[
+            '-derivedDataPath', buildDirectory.path,
+            '-parallel-testing-enabled', 'NO',
+          ];
+          try {
+            final bool built = await runXcodeBuild(
+              platformDirectory: iosDir,
+              destination: 'id=$deviceId',
+              testName: '$projectName-build',
+              configuration: 'Debug',
+              actions: const <String>['build-for-testing'],
+              extraOptions: buildOptions,
+              skipCodesign: true,
+            );
+            if (!built) {
+              return false;
+            }
+
+            final String app = path.join(buildDirectory.path, 'Build', 'Products',
+                'Debug-iphonesimulator', 'Runner.app');
+            await exec('xcrun', <String>['simctl', 'bootstatus', deviceId, '-b']);
+            await exec('xcrun', <String>['simctl', 'install', deviceId, app]);
+            await exec('xcrun', <String>[
+              'simctl', 'launch', deviceId, 'com.google.experimental0.dev',
+            ]);
+            await exec('xcrun', <String>[
+              'simctl', 'launch', deviceId, 'com.apple.Preferences',
+            ]);
+            // Start the system's association lookup before XCTest starts.
+            // This is not the measured warm delivery; XCTest still backgrounds
+            // the app, opens the URL through the OS, and checks the destination.
+            await exec('xcrun', <String>[
+              'simctl', 'openurl', deviceId,
+              'https://flutter-dashboard.appspot.com/invalid_warm',
+            ]);
+
+            return await runXcodeTests(
+              platformDirectory: iosDir,
+              destination: 'id=$deviceId',
+              testName: projectName,
+              configuration: 'Debug',
+              actions: const <String>['test-without-building'],
+              extraOptions: buildOptions,
+              skipCodesign: true,
+            );
+          } finally {
+            buildDirectory.deleteSync(recursive: true);
+          }"""
+    patched = content.replace(anchor, replacement, 1)
+    if "import 'dart:io';" not in patched:
+        patched = patched.replace("import 'dart:async';", "import 'dart:async';\nimport 'dart:io';", 1)
+    return patched
+
+
 def await_simulator_teardown(content):
     return content.replace("unawaited(removeIOSSimulator(simulatorDeviceId));",
                            "await removeIOSSimulator(simulatorDeviceId);", 1)
@@ -600,6 +667,9 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         if task == "module_test_ios":
             apply_patch(directory / "bin/tasks" / (task + ".dart"),
                         patch_module_ios_xcode_workers, task + "-xcode-workers")
+        if simulator and task == "ios_universal_link_test":
+            apply_patch(directory / "bin/tasks" / (task + ".dart"),
+                        patch_standalone_universal_link_prewarm, task + "-prewarm")
         if simulator and task in UNIVERSAL_LINK_TEST_SOURCES:
             apply_patch(directory / "lib/framework/ios.dart",
                         patch_simulator_association_diagnostics, task + "-association-diagnostics")
