@@ -201,7 +201,7 @@ UNIVERSAL_LINK_TEST_SOURCES = {
 }
 
 
-def patch_warm_universal_link_delivery(content):
+def patch_warm_universal_link_delivery(content, *, readiness_seconds=120):
     """Wait for the simulator's domain association before the upstream warm launch."""
     test = r"(?ms)^  func testWarmStartUniversalLink\(\) throws \{\n.*?^  \}"
     launch = '    let app = XCUIApplication()\n    app.launch()\n'
@@ -216,7 +216,7 @@ def patch_warm_universal_link_delivery(content):
       XCTFail("Could not terminate the app before checking its Universal Link")
       return
     }
-    let deadline = ProcessInfo.processInfo.systemUptime + 120
+    let deadline = ProcessInfo.processInfo.systemUptime + AASA_READINESS_SECONDS
     while true {
       XCUIDevice.shared.system.open(url)
       if app.wait(for: .runningForeground, timeout: 5) {
@@ -242,6 +242,8 @@ def patch_warm_universal_link_delivery(content):
       return
     }
 """
+
+    readiness = readiness.replace("AASA_READINESS_SECONDS", str(readiness_seconds))
 
     def patch(match):
         body = match[0]
@@ -357,13 +359,29 @@ def patch_standalone_universal_link_prewarm(content):
               'https://flutter-dashboard.appspot.com/invalid_warm',
             ]);
 
+            const String warmCase = 'RunnerUITests/RunnerUITests/testWarmStartUniversalLink';
+            final bool warmPassed = await runXcodeTests(
+              platformDirectory: iosDir,
+              destination: 'id=$deviceId',
+              testName: '$projectName-warm',
+              configuration: 'Debug',
+              actions: const <String>['test-without-building'],
+              extraOptions: <String>[...buildOptions, '-only-testing:$warmCase'],
+              skipCodesign: true,
+            );
+            if (!warmPassed) {
+              return false;
+            }
+
+            // The second invocation runs every remaining test and excludes
+            // only the warm case whose result has already been checked.
             return await runXcodeTests(
               platformDirectory: iosDir,
               destination: 'id=$deviceId',
               testName: projectName,
               configuration: 'Debug',
               actions: const <String>['test-without-building'],
-              extraOptions: buildOptions,
+              extraOptions: <String>[...buildOptions, '-skip-testing:$warmCase'],
               skipCodesign: true,
             );
           } finally {
@@ -690,8 +708,9 @@ def run_devicelab(root, results, task, source_target, *, simulator=False, policy
         if simulator:
             for relative in UNIVERSAL_LINK_TEST_SOURCES.get(task, ()):
                 path = root / "dev/integration_tests" / relative
-                apply_patch(path, patch_warm_universal_link_delivery,
-                            task + "-" + path.stem + "-warm-universal-link")
+                apply_patch(path, lambda content: patch_warm_universal_link_delivery(
+                    content, readiness_seconds=240 if task == "ios_universal_link_test" else 120),
+                    task + "-" + path.stem + "-warm-universal-link")
         try:
             code = run([dart, "bin/test_runner.dart", "test", "--exit", "--task", task,
                         "--results-file", str(results / (task + "-devicelab.json"))],

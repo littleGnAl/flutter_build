@@ -170,6 +170,9 @@ class IOSCITests(unittest.TestCase):
         self.assertIn('app.wait(for: .notRunning', readiness)
         self.assertIn('app.state == .notRunning, safari.state == .runningForeground', readiness)
         self.assertIn('ProcessInfo.processInfo.systemUptime < deadline', readiness)
+        self.assertIn('systemUptime + 120', after)
+        self.assertIn('systemUptime + 240',
+                      ios.patch_warm_universal_link_delivery(before, readiness_seconds=240))
         self.assertIn('app.terminate()\n        break', readiness)
         measured, custom_scheme = warm.split('  func testWarmStartCustomScheme', 1)
         self.assertEqual(measured.count('XCUIDevice.shared.system.open(url)'), 1)
@@ -574,13 +577,16 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
           );"""
         after = ios.patch_standalone_universal_link_prewarm(before)
         self.assertIn("import 'dart:io';", after)
-        self.assertEqual(after.count("destination: 'id=$deviceId'"), 2)
-        self.assertEqual(after.count("extraOptions: buildOptions"), 2)
+        self.assertEqual(after.count("destination: 'id=$deviceId'"), 3)
+        self.assertEqual(after.count("extraOptions: buildOptions"), 1)
         self.assertIn("'-parallel-testing-enabled', 'NO'", after)
         self.assertLess(after.index('build-for-testing'), after.index("'install'"))
         self.assertLess(after.index("'install'"), after.index("'openurl'"))
         self.assertLess(after.index("'openurl'"), after.index("test-without-building"))
-        self.assertNotIn('only-testing', after)
+        self.assertIn("'-only-testing:$warmCase'", after)
+        self.assertIn("'-skip-testing:$warmCase'", after)
+        self.assertLess(after.index("'-only-testing:$warmCase'"), after.index("if (!warmPassed)"))
+        self.assertLess(after.index("if (!warmPassed)"), after.index("'-skip-testing:$warmCase'"))
         self.assertEqual(ios.patch_standalone_universal_link_prewarm(after), after)
 
     def test_targeted_ios_plan_keeps_only_the_official_module_job(self):
