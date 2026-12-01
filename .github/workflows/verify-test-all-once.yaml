@@ -1,0 +1,83 @@
+name: Test Flutter Android and iOS
+run-name: Flutter all tests · littleGnAl/flutter@2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+on:
+  push:
+    branches: [littlegnal/fix-flutter-ci-bootstrap]
+    paths: ['.github/workflows/verify-test-all-once.yaml']
+
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve the requested source revision once
+        id: ref
+        env:
+          FLUTTER_REPO_INPUT: littleGnAl/flutter
+          FLUTTER_REF_INPUT: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+        run: python3 scripts/ci/resolve_ref.py --repo "$FLUTTER_REPO_INPUT" --ref "$FLUTTER_REF_INPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: littleGnAl/flutter
+          ref: ${{ steps.ref.outputs.sha }}
+          path: flutter
+          persist-credentials: false
+      - uses: ./.github/actions/setup-official-ci
+        with:
+          artifact-name: official-ci-policy-${{ steps.ref.outputs.sha }}
+      - name: Record revision
+        env:
+          SOURCE_SHA: ${{ steps.ref.outputs.sha }}
+          SOURCE_REPO: littleGnAl/flutter
+          SOURCE_REF: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+        run: |
+          python3 - <<'PY'
+          import os
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              report.write("Flutter source: " + os.environ["SOURCE_REPO"] + "\n\n")
+              report.write("Requested ref: " + os.environ["SOURCE_REF"] + "\n\n")
+              report.write("Resolved commit: " + os.environ["SOURCE_SHA"] + "\n")
+          PY
+  android:
+    needs: resolve
+    if: ${{ 'all' == 'all' || 'all' == 'android' }}
+    uses: ./.github/workflows/test_android.yaml
+    with:
+      suites: all
+      flutter_repo: littleGnAl/flutter
+      flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+      resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
+  ios:
+    needs: resolve
+    if: ${{ 'all' == 'all' || 'all' == 'ios' }}
+    uses: ./.github/workflows/test_ios.yaml
+    with:
+      flutter_repo: littleGnAl/flutter
+      flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+      resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
+  android-tools:
+    needs: resolve
+    if: ${{ 'all' == 'all' || 'all' == 'android' || 'all' == 'android-tools' }}
+    uses: ./.github/workflows/test_android_tools.yaml
+    with:
+      flutter_repo: littleGnAl/flutter
+      flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+      resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
+  android-goldens:
+    needs: resolve
+    if: ${{ 'all' == 'android-goldens' }}
+    uses: ./.github/workflows/test_android_goldens.yaml
+    with:
+      flutter_repo: littleGnAl/flutter
+      flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
+      resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
