@@ -595,13 +595,18 @@ def read_configuration(root):
 
 
 def target_runner(configuration, target):
-    """Honor the official target CPU; an unconstrained Mac can use arm64."""
+    """Honor official CPU constraints before choosing hosted runner defaults."""
     prefix = target["name"].split()[0].lower()
     properties = {**configuration.get("platform_properties", {}).get(prefix, {}).get("properties", {}),
                   **target.get("properties", {})}
     if not prefix.startswith("mac") or properties.get("device_type", "none") != "none":
         return None
-    cpu = properties.get("cpu", "x86" if prefix == "mac_x64" else "arm64")
+    # The Intel host has more CPU cores and memory for fresh-simulator association.
+    # Use it for this task only when the official builder leaves CPU unspecified.
+    prefer_intel = prefix == "mac_x64" or (
+        prefix == "mac" and properties.get("task_name") == "ios_universal_link_test"
+    )
+    cpu = properties.get("cpu", "x86" if prefer_intel else "arm64")
     if cpu == "arm64":
         return "macos-15", "arm64"
     if cpu in {"x86", "x64", "x86_64"}:
