@@ -7,11 +7,11 @@ permissions:
   contents: read
 jobs:
   ios:
-    uses: ./.github/workflows/test_ios.yaml
+    uses: ./.github/workflows/verify-ios-hosted-reusable.yaml
     with:
       flutter_repo: littleGnAl/flutter
       flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
       xcode_version: '26.3'
       only_task: ios_universal_link_test
-# Verify real OS routing inside XCTest without a simctl openurl preflight.
+# Compare the same arm64/Xcode test on macos-26 after two unassigned macos-15 jobs.
 
