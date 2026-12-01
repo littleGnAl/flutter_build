@@ -13,5 +13,5 @@ jobs:
       flutter_ref: 2bad48cd01897ad3cec62ba19dcb72944e3aa50e
       xcode_version: '26.3'
       only_task: ios_universal_link_test
-# Exercise warm OS routing without terminating or relaunching the target.
+# Verify real OS routing inside XCTest without a simctl openurl preflight.
 

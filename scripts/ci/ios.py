@@ -342,7 +342,7 @@ def patch_standalone_universal_link_use_cdn(content):
 
 
 def patch_standalone_universal_link_prewarm(content):
-    """Start AASA discovery on the exact simulator before unmodified XCTest assertions."""
+    """Install on the exact simulator to start AASA discovery before XCTest."""
     anchor = """          return runXcodeTests(
             platformDirectory: iosDir,
             destination: 'id=$deviceId',
@@ -376,19 +376,9 @@ def patch_standalone_universal_link_prewarm(content):
                 'Debug-iphonesimulator', 'Runner.app');
             await exec('xcrun', <String>['simctl', 'bootstatus', deviceId, '-b']);
             await exec('xcrun', <String>['simctl', 'install', deviceId, app]);
-            await exec('xcrun', <String>[
-              'simctl', 'launch', deviceId, 'com.google.experimental0.dev',
-            ]);
-            await exec('xcrun', <String>[
-              'simctl', 'launch', deviceId, 'com.apple.Preferences',
-            ]);
-            // Start the system's association lookup before XCTest starts.
-            // This is not the measured warm delivery; XCTest still backgrounds
-            // the app, opens the URL through the OS, and checks the destination.
-            await exec('xcrun', <String>[
-              'simctl', 'openurl', deviceId,
-              'https://flutter-dashboard.appspot.com/invalid_warm',
-            ]);
+            // Installing starts iOS's associated-domain lookup. Do not open
+            // the URL here: a preflight request can time out before XCTest and
+            // is not needed for the actual warm delivery assertion.
 
             const String warmCase = 'RunnerUITests/RunnerUITests/testWarmStartUniversalLink';
             final bool warmPassed = await runXcodeTests(
