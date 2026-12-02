@@ -428,7 +428,8 @@ def patch_standalone_universal_link_use_cdn(content):
 
 
 def patch_standalone_universal_link_prewarm(content):
-    """Install on the exact simulator before XCTest checks system link readiness."""
+    """Wait for simulator startup, then build and install before link readiness."""
+    boot_anchor = "        simulatorDeviceId = deviceId;\n"
     anchor = """          return runXcodeTests(
             platformDirectory: iosDir,
             destination: 'id=$deviceId',
@@ -436,7 +437,7 @@ def patch_standalone_universal_link_prewarm(content):
             configuration: 'Debug',
             skipCodesign: true,
           );"""
-    if content.count(anchor) != 1:
+    if content.count(anchor) != 1 or content.count(boot_anchor) != 1:
         return content
     replacement = """          final Directory buildDirectory =
               Directory.systemTemp.createTempSync('flutter_universal_link_build.');
@@ -460,7 +461,6 @@ def patch_standalone_universal_link_prewarm(content):
 
             final String app = path.join(buildDirectory.path, 'Build', 'Products',
                 'Debug-iphonesimulator', 'Runner.app');
-            await exec('xcrun', <String>['simctl', 'bootstatus', deviceId, '-b']);
             await exec('xcrun', <String>['simctl', 'install', deviceId, app]);
             // Install on the simulator used by XCTest. Installation alone
             // does not prove association; the warm test's readiness fixture
@@ -495,6 +495,10 @@ def patch_standalone_universal_link_prewarm(content):
             buildDirectory.deleteSync(recursive: true);
           }"""
     patched = content.replace(anchor, replacement, 1)
+    patched = patched.replace(boot_anchor, boot_anchor + """        // simctl boot returns before first-boot setup is complete. Wait before
+        // Flutter queries Xcode build settings or starts compiling the app.
+        await exec('xcrun', <String>['simctl', 'bootstatus', deviceId, '-b']);
+""", 1)
     if "import 'dart:io';" not in patched:
         patched = patched.replace("import 'dart:async';", "import 'dart:async';\nimport 'dart:io';", 1)
     return patched

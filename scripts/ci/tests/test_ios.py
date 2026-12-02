@@ -694,6 +694,8 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
 
     def test_standalone_link_preinstalls_on_same_simulator_before_testing(self):
         before = """import 'dart:async';
+        simulatorDeviceId = deviceId;
+          await flutter('build', options: <String>['ios', '-v', '--simulator', '--config-only']);
           return runXcodeTests(
             platformDirectory: iosDir,
             destination: 'id=$deviceId',
@@ -706,6 +708,10 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
         self.assertEqual(after.count("destination: 'id=$deviceId'"), 3)
         self.assertEqual(after.count("extraOptions: buildOptions"), 1)
         self.assertIn("'-parallel-testing-enabled', 'NO'", after)
+        self.assertEqual(after.count("'bootstatus'"), 1)
+        self.assertLess(after.index('simulatorDeviceId = deviceId'), after.index("'bootstatus'"))
+        self.assertLess(after.index("'bootstatus'"), after.index('await flutter('))
+        self.assertLess(after.index('await flutter('), after.index('build-for-testing'))
         self.assertLess(after.index('build-for-testing'), after.index("'install'"))
         self.assertLess(after.index("'install'"), after.index("test-without-building"))
         self.assertNotIn("'openurl'", after)
@@ -715,6 +721,9 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
         self.assertLess(after.index("'-only-testing:$warmCase'"), after.index("if (!warmPassed)"))
         self.assertLess(after.index("if (!warmPassed)"), after.index("'-skip-testing:$warmCase'"))
         self.assertEqual(ios.patch_standalone_universal_link_prewarm(after), after)
+        without_boot_anchor = before.replace('        simulatorDeviceId = deviceId;\n', '')
+        self.assertEqual(ios.patch_standalone_universal_link_prewarm(without_boot_anchor),
+                         without_boot_anchor)
 
     def test_targeted_ios_plan_keeps_only_the_official_module_job(self):
         with tempfile.TemporaryDirectory() as temporary:
