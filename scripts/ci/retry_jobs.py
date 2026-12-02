@@ -27,6 +27,38 @@ ALLOWED_WORKFLOWS = {
     ".github/workflows/verify_job_retries.yaml",
 }
 RETRYABLE = {"failure", "timed_out"}
+ACQUISITION_ERROR = "The job was not acquired by Runner of type hosted even after multiple attempts"
+
+
+def unassigned_cancelled(job):
+    return (job.get("status") == "completed" and job.get("conclusion") == "cancelled"
+            and bool(job.get("completed_at")) and job.get("runner_id") in (None, 0)
+            and job.get("runner_name") in (None, "") and job.get("steps") == [])
+
+
+def execution_key(job):
+    return (job.get("run_id"), job.get("name"), job.get("started_at"), job.get("completed_at"))
+
+
+def acquisition_cancelled_run(plan):
+    cancelled = [job for job in plan["latest"].values() if job["conclusion"] == "cancelled"]
+    return (bool(cancelled) and not plan["ambiguous"]
+            and all(job.get("runner_acquisition_failure") is True for job in cancelled))
+
+
+def cancellation_history_incomplete(history, plan, attempt):
+    terminal_times = defaultdict(list)
+    for job in history:
+        if (job.get("run_attempt") == attempt and job.get("status") == "completed"
+                and job.get("conclusion") is not None and job.get("completed_at")):
+            terminal_times[job.get("name")].append(job["completed_at"])
+    return (any(job["run_attempt"] != attempt for job in plan["latest"].values()
+                if job["conclusion"] == "cancelled")
+            or any(job.get("run_attempt") == attempt
+                   and (job.get("status") != "completed" or job.get("conclusion") is None)
+                   and (not job.get("started_at")
+                        or not any(end >= job["started_at"] for end in terminal_times[job.get("name")]))
+                   for job in history))
 
 
 def plan_retries(history, max_retries=MAX_RETRIES):
@@ -84,7 +116,8 @@ def plan_retries(history, max_retries=MAX_RETRIES):
             ambiguous.add(name)
     counts = {name: len(items) for name, items in executions.items()}
     failed = [job for name, job in sorted(latest.items())
-              if job["conclusion"] in RETRYABLE and name not in ambiguous]
+              if (job["conclusion"] in RETRYABLE or job.get("runner_acquisition_failure") is True)
+              and name not in ambiguous]
     return {
         "candidates": [job for job in failed if counts[job["name"]] <= max_retries],
         "exhausted": [job for job in failed if counts[job["name"]] > max_retries],
@@ -108,6 +141,7 @@ class GitHub:
         self.token = token
         self.sleep = sleep
         self.workflow_cache = {}
+        self.acquisition_failures = set()
 
     def request(self, method, path, data=None):
         url = "https://api.github.com/repos/" + self.repository + path
@@ -148,8 +182,35 @@ class GitHub:
             batch = result["jobs"]
             jobs.extend(batch)
             if len(batch) < 100:
-                return jobs
+                return self.classify_cancellations(jobs)
         raise RuntimeError("Job history exceeded the pagination safety limit")
+
+    def classify_cancellations(self, jobs):
+        for job in jobs:
+            if not unassigned_cancelled(job) or execution_key(job) in self.acquisition_failures:
+                continue
+            # A lack of steps alone does not distinguish a manual cancellation.
+            # Require GitHub's exact hosted-runner acquisition error as evidence.
+            check_url = job.get("check_run_url") or ""
+            match = re.fullmatch(r"https://api\.github\.com/repos/"
+                                 + re.escape(self.repository) + r"/check-runs/([0-9]+)", check_url)
+            if not match:
+                continue
+            for page in range(1, 11):
+                annotations = self.request("GET", f"/check-runs/{match[1]}/annotations?per_page=100&page={page}")
+                verified = any(item.get("annotation_level") == "failure"
+                               and item.get("message", "").strip() == ACQUISITION_ERROR
+                               for item in annotations)
+                if verified:
+                    self.acquisition_failures.add(execution_key(job))
+                    break
+                if len(annotations) < 100:
+                    break
+        # A carried-over record may have a new check ID without copied
+        # annotations. Proof belongs to the actual execution, not the copy ID.
+        return [{**job, "runner_acquisition_failure": True}
+                if unassigned_cancelled(job) and execution_key(job) in self.acquisition_failures
+                else job for job in jobs]
 
     def rerun_job(self, job_id):
         return self.request("POST", f"/actions/jobs/{job_id}/rerun", {})
@@ -220,14 +281,15 @@ class Controller:
         validate_run(run, self.repository, self.run_id)
         return run
 
-    def wait_for_attempt(self, previous_attempt):
+    def wait_for_attempt(self, previous_attempt, *, allow_previous_cancelled=False):
         deadline = self.clock() + 180
         while self.clock() < deadline:
             run = self.current()
-            if run["status"] == "completed" and run["conclusion"] == "cancelled":
-                return False
             if run["run_attempt"] > previous_attempt:
                 return True
+            if (run["status"] == "completed" and run["conclusion"] == "cancelled"
+                    and not allow_previous_cancelled):
+                return False
             self.sleep(min(self.poll_seconds, 10))
         raise RuntimeError("A rerun was requested but a newer attempt could not be confirmed; not repeating the POST")
 
@@ -237,7 +299,7 @@ class Controller:
         stale_since = None
         while True:
             run = self.current()
-            if run["status"] == "completed" and run["conclusion"] in ("success", "cancelled", "neutral", "skipped"):
+            if run["status"] == "completed" and run["conclusion"] in ("success", "neutral", "skipped"):
                 self.report({"event": "finished", "run_id": self.run_id, "conclusion": run["conclusion"]})
                 return run["conclusion"]
             # A workflow_dispatch continuation is supported with GITHUB_TOKEN.
@@ -249,7 +311,7 @@ class Controller:
             if run["status"] != "completed":
                 self.sleep(self.poll_seconds)
                 continue
-            if run["conclusion"] not in RETRYABLE:
+            if run["conclusion"] not in RETRYABLE and run["conclusion"] != "cancelled":
                 self.report({"event": "not_retryable", "conclusion": run["conclusion"]})
                 return "not_retryable"
             if run["run_attempt"] >= 51:
@@ -261,9 +323,14 @@ class Controller:
             fresh = self.current()
             if fresh["status"] != "completed" or fresh["run_attempt"] != run["run_attempt"] or fresh["conclusion"] != run["conclusion"]:
                 continue
+            if run["conclusion"] == "cancelled" and not acquisition_cancelled_run(plan):
+                self.report({"event": "finished", "run_id": self.run_id, "conclusion": "cancelled"})
+                return "cancelled"
             # Run metadata and job history can become visible at different times.
             # Never issue another POST for the same completed execution.
             stale = (not any(j.get("run_attempt") == run["run_attempt"] for j in history)
+                     or (run["conclusion"] == "cancelled"
+                         and cancellation_history_incomplete(history, plan, run["run_attempt"]))
                      or any((j["name"], j.get("started_at"), j.get("completed_at")) in requested
                             for j in plan["candidates"]))
             if stale:
@@ -285,11 +352,17 @@ class Controller:
                 return "dependency_budget_limit"
             non_success = [job for job in plan["latest"].values()
                            if job["conclusion"] not in ("success", "neutral", "skipped")]
-            # Batch only when every remaining failed job has budget. Otherwise
-            # rerun one eligible job; never include an exhausted/cancelled job.
+            # Batch only ordinary failures when all have budget. Verified
+            # infrastructure cancellations use the explicit single-job API.
             batch = (len(eligible) > 1 and not plan["ambiguous"]
-                     and len(non_success) == len(eligible))
+                     and len(non_success) == len(eligible)
+                     and all(job["conclusion"] in RETRYABLE for job in eligible))
             selected = eligible if batch else eligible[:1]
+            if any(job.get("runner_acquisition_failure") is True for job in selected):
+                delay = min(60 * 2 ** (max(plan["counts"][j["name"]] for j in selected) - 1), 240)
+                self.report({"event": "runner_capacity_backoff", "seconds": delay,
+                             "jobs": [j["name"] for j in selected]})
+                self.sleep(delay)
             fresh = self.current()
             if fresh["status"] != "completed" or fresh["run_attempt"] != run["run_attempt"] or fresh["conclusion"] != run["conclusion"]:
                 continue
@@ -308,7 +381,8 @@ class Controller:
                     raise
                 self.report({"event": "rerun_response_uncertain", "status": error.status})
             requested.update((j["name"], j.get("started_at"), j.get("completed_at")) for j in selected)
-            if not self.wait_for_attempt(run["run_attempt"]):
+            if not self.wait_for_attempt(run["run_attempt"],
+                                         allow_previous_cancelled=run["conclusion"] == "cancelled"):
                 return "cancelled"
 
 

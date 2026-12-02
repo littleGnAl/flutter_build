@@ -20,6 +20,7 @@ on:
 permissions:
   contents: read
   actions: write
+  checks: read
 
 concurrency:
   group: retry-test-jobs-${{ github.event.workflow_run.id || inputs.run_id }}
