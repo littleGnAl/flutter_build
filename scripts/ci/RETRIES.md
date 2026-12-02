@@ -1,7 +1,8 @@
 # Automatic test job retries
 
 `retry_failed_jobs.yaml` monitors the full Android/iOS workflow and the standalone
-test workflows. After a run completes, it retries failed or timed-out jobs up to
+test workflows. After a run completes, it retries failed or timed-out jobs and
+verified runner-acquisition cancellations up to
 three additional times (four executions including the initial one). Independent
 successful jobs are not rerun. GitHub can also rerun downstream dependants of a
 selected job; this is the same behavior as the GitHub **Re-run job** operation.
@@ -24,11 +25,18 @@ from an explicit allowlist.
   untouched jobs into new workflow attempts with new job IDs, and can leave
   unfinished placeholder jobs behind; neither consumes another retry.
 - Actual manual reruns and dependent-job executions also consume the budget.
-- A job that succeeds is left alone. A cancelled run is not resumed; cancelled
-  jobs are not selected. Exhausted failures keep the test run red.
+- A job that succeeds is left alone. Manual or unexplained cancellations are
+  not resumed. Exhausted failures keep the test run red.
+- A cancelled job with no runner and no steps is retried only when its check
+  annotations contain GitHub's exact hosted-runner acquisition error. This
+  platform failure consumes the same three-retry budget, with 60/120/240-second
+  backoff. A cancelled run is eligible only if every latest cancelled job has
+  that evidence and no history is ambiguous. These retries use the single-job
+  endpoint, preserving independent successful jobs.
 - Ambiguous names/timestamps are reported without automatically rerunning them.
-- If all failed jobs have budget, they are retried together. If some have
-  exhausted their budget, remaining eligible jobs are retried individually.
+- If all ordinary failed jobs have budget, they are retried together. If some
+  have exhausted their budget or have a verified infrastructure cancellation,
+  remaining eligible jobs are retried individually.
 - GitHub's platform cap of 50 reruns per workflow run still applies.
 
 The workflow attempt number is used only to confirm that a rerun was accepted,

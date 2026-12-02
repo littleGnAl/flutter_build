@@ -68,6 +68,41 @@ class RetryDependenciesTest(unittest.TestCase):
               b: {needs: a, runs-on: ubuntu-latest}
         """, [upstream, downstream], {"a": 1, "b": 1}), [])
 
+    def test_verified_runner_acquisition_cancellation_is_retryable_within_budget(self):
+        candidate = job("a", conclusion="cancelled")
+        candidate["runner_acquisition_failure"] = True
+        source = "jobs:\n  a: {runs-on: ubuntu-latest}\n"
+        self.assertEqual(self.choose(source, [candidate], {"a": 3},
+                                     [candidate]), [candidate])
+        self.assertEqual(self.choose(source, [candidate], {"a": 4},
+                                     [candidate]), [])
+
+    def test_verified_runner_acquisition_downstream_still_obeys_budget(self):
+        upstream, downstream = job("a"), job("b", conclusion="cancelled")
+        downstream["runner_acquisition_failure"] = True
+        source = """
+            jobs:
+              a: {runs-on: ubuntu-latest}
+              b: {needs: a, runs-on: ubuntu-latest}
+        """
+        self.assertEqual(self.choose(source, [upstream, downstream],
+                                     {"a": 1, "b": 3}), [upstream])
+        self.assertEqual(self.choose(source, [upstream, downstream],
+                                     {"a": 1, "b": 4}), [])
+
+    def test_unverified_runner_acquisition_flag_does_not_allow_cancellation(self):
+        upstream, downstream = job("a"), job("b", conclusion="cancelled")
+        source = """
+            jobs:
+              a: {runs-on: ubuntu-latest}
+              b: {needs: a, runs-on: ubuntu-latest}
+        """
+        for flag in (None, False, "true"):
+            with self.subTest(flag=flag):
+                downstream["runner_acquisition_failure"] = flag
+                self.assertEqual(self.choose(source, [upstream, downstream],
+                                             {"a": 1, "b": 1}), [])
+
     def test_ambiguous_downstream_blocks_upstream(self):
         upstream, downstream = job("a"), job("b", conclusion="success")
         self.assertEqual(self.choose("""

@@ -196,7 +196,8 @@ def safe_candidates(workflow_path, load_workflow, latest_jobs, counts,
                 continue
             if (len(possible) != 1 or other_name in ambiguous_names
                     or counts.get(other_name, 0) >= max_executions
-                    or other.get("conclusion") == "cancelled"):
+                    or (other.get("conclusion") == "cancelled"
+                        and other.get("runner_acquisition_failure") is not True)):
                 unsafe = True
                 break
         if not unsafe:

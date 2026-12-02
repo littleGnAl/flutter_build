@@ -37,6 +37,13 @@ def ids(jobs):
     return {item["id"] for item in jobs}
 
 
+def unacquired_job(job_id=1, **overrides):
+    result = job(job_id, conclusion="cancelled", runner_id=0, runner_name="",
+                 steps=[], check_run_url=f"https://api.github.com/repos/littleGnAl/flutter_build/check-runs/{job_id}")
+    result.update(overrides)
+    return result
+
+
 class RetryPlanTest(unittest.TestCase):
     def test_retries_failures_and_timeouts_but_not_other_conclusions(self):
         history = [job(index, name=conclusion, conclusion=conclusion)
@@ -162,6 +169,28 @@ class RetryPlanTest(unittest.TestCase):
         self.assertEqual(plan["counts"][failed["name"]], 2)
         self.assertEqual(plan["candidates"], [])
         self.assertEqual(plan["exhausted"], [])
+
+    def test_verified_runner_acquisition_failure_is_retryable_without_relabeling(self):
+        cancelled = unacquired_job(runner_acquisition_failure=True)
+        plan = retry_jobs.plan_retries([cancelled])
+        self.assertEqual(ids(plan["candidates"]), {cancelled["id"]})
+        self.assertEqual(plan["latest"][cancelled["name"]]["conclusion"], "cancelled")
+        self.assertEqual(plan["counts"][cancelled["name"]], 1)
+
+    def test_runner_acquisition_failures_consume_the_same_three_retry_budget(self):
+        for executions in (1, 3, 4):
+            with self.subTest(executions=executions):
+                history = [unacquired_job(
+                    index, run_attempt=index, runner_acquisition_failure=True,
+                    started_at=f"2026-12-02T{index:02d}:00:00Z",
+                    completed_at=f"2026-12-02T{index:02d}:15:00Z")
+                    for index in range(1, executions + 1)]
+                plan = retry_jobs.plan_retries(history)
+                self.assertEqual(plan["counts"][history[0]["name"]], executions)
+                self.assertEqual(ids(plan["candidates"]),
+                                 {executions} if executions < 4 else set())
+                self.assertEqual(ids(plan["exhausted"]),
+                                 {executions} if executions == 4 else set())
 
     def test_same_attempt_duplicate_name_is_ambiguous(self):
         failed = job()
@@ -298,13 +327,18 @@ class RetryControllerTest(unittest.TestCase):
             api, REPOSITORY, RUN_ID, clock=clock, sleep=clock.sleep,
             poll_seconds=10, report=lambda event: None, **options)
 
-    def test_success_and_cancellation_stop_without_reading_history(self):
-        for conclusion in ("success", "cancelled"):
-            with self.subTest(conclusion=conclusion):
-                api = FakeAPI(workflow_run(conclusion=conclusion))
-                self.assertEqual(self.controller(api).run(), conclusion)
-                self.assertEqual(api.history_reads, 0)
-                self.assertEqual(api.mutations, [])
+    def test_success_stops_without_reading_history(self):
+        api = FakeAPI(workflow_run(conclusion="success"))
+        self.assertEqual(self.controller(api).run(), "success")
+        self.assertEqual(api.history_reads, 0)
+        self.assertEqual(api.mutations, [])
+
+    def test_unknown_cancellation_stops_without_retrying(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"),
+                      [job(conclusion="cancelled")])
+        self.assertEqual(self.controller(api).run(), "cancelled")
+        self.assertGreaterEqual(api.history_reads, 1)
+        self.assertEqual(api.mutations, [])
 
     def test_waits_for_whole_run_before_retrying_failed_jobs(self):
         api = FakeAPI(workflow_run(status="in_progress", conclusion=None))
@@ -312,7 +346,7 @@ class RetryControllerTest(unittest.TestCase):
         clock.on_sleep = lambda: setattr(api, "state", workflow_run(conclusion="cancelled"))
         self.assertEqual(self.controller(api, clock).run(), "cancelled")
         self.assertEqual(clock.sleeps, [10])
-        self.assertEqual(api.history_reads, 0)
+        self.assertGreaterEqual(api.history_reads, 1)
         self.assertEqual(api.mutations, [])
 
     def test_rechecks_cancellation_after_reading_job_history(self):
@@ -477,6 +511,127 @@ class RetryControllerTest(unittest.TestCase):
         self.assertEqual(self.controller(api).run(), "cancelled")
         self.assertEqual(api.mutations, [("job", 1)])
 
+    def test_verified_capacity_cancellation_is_retried_with_single_job_api(self):
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                api = FakeAPI(workflow_run(conclusion=conclusion), [
+                    unacquired_job(1, name="a", runner_acquisition_failure=True),
+                    unacquired_job(2, name="b", runner_acquisition_failure=True)])
+                self.assertEqual(self.controller(api).run(), "success")
+                self.assertEqual(api.mutations, [("job", 1)])
+
+    def test_manual_cancellation_mixed_with_capacity_failure_stops_all_retries(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [
+            unacquired_job(1, name="capacity", runner_acquisition_failure=True),
+            job(2, name="manual", conclusion="cancelled")])
+        self.assertEqual(self.controller(api).run(), "cancelled")
+        self.assertEqual(api.mutations, [])
+
+    def test_ambiguous_capacity_cancellation_is_not_retried(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [
+            unacquired_job(1, runner_acquisition_failure=True),
+            unacquired_job(2, runner_acquisition_failure=True,
+                           started_at="2026-12-02T02:00:00Z",
+                           completed_at="2026-12-02T02:15:00Z")])
+        self.assertEqual(self.controller(api).run(), "cancelled")
+        self.assertEqual(api.mutations, [])
+
+    def test_old_verified_cancellation_with_current_queued_job_fails_closed(self):
+        original = unacquired_job(runner_acquisition_failure=True)
+        queued = unacquired_job(
+            2, run_attempt=2, status="queued", conclusion=None,
+            started_at="2026-12-02T02:00:00Z", completed_at=None)
+        api = FakeAPI(workflow_run(2, conclusion="cancelled"), [original, queued])
+        clock = FakeClock()
+        with self.assertRaisesRegex(RuntimeError, "Job history did not advance"):
+            self.controller(api, clock).run()
+        self.assertEqual(api.mutations, [])
+        self.assertEqual(clock.now, 180)
+
+    def test_cancelled_clone_older_than_current_queued_job_fails_closed(self):
+        original = unacquired_job(runner_acquisition_failure=True)
+        clone = {**original, "id": 3, "run_attempt": 2}
+        queued = unacquired_job(
+            2, run_attempt=2, status="queued", conclusion=None,
+            started_at="2026-12-02T02:00:00Z", completed_at=None)
+        api = FakeAPI(workflow_run(2, conclusion="cancelled"),
+                      [original, clone, queued])
+        clock = FakeClock()
+        with self.assertRaisesRegex(RuntimeError, "Job history did not advance"):
+            self.controller(api, clock).run()
+        self.assertEqual(api.mutations, [])
+        self.assertEqual(clock.now, 180)
+
+    def test_older_queued_orphan_does_not_block_verified_current_cancellation(self):
+        original = unacquired_job(runner_acquisition_failure=True)
+        orphan = unacquired_job(
+            2, run_attempt=2, status="queued", conclusion=None,
+            started_at="2026-12-02T01:59:00Z", completed_at=None)
+        current = unacquired_job(
+            3, run_attempt=2, runner_acquisition_failure=True,
+            started_at="2026-12-02T02:00:00Z",
+            completed_at="2026-12-02T02:15:00Z")
+        api = FakeAPI(workflow_run(2, conclusion="cancelled"),
+                      [original, orphan, current])
+        clock = FakeClock()
+        self.assertEqual(self.controller(api, clock).run(), "success")
+        self.assertEqual(api.mutations, [("job", 3)])
+        self.assertEqual(clock.sleeps, [120])
+
+    def test_previous_verified_cancelled_metadata_does_not_stop_post_confirmation(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [
+            unacquired_job(runner_acquisition_failure=True)])
+        clock = FakeClock()
+        api.on_rerun = lambda: None
+        clock.on_sleep = lambda: (setattr(api, "state", workflow_run(2, conclusion="success"))
+                                  if api.mutations else None)
+        self.assertEqual(self.controller(api, clock).run(), "success")
+        self.assertEqual(api.mutations, [("job", 1)])
+        self.assertEqual(clock.sleeps, [60, 10])
+
+    def test_unconfirmed_capacity_retry_does_not_repeat_post_or_report_manual_cancel(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [
+            unacquired_job(runner_acquisition_failure=True)])
+        clock = FakeClock()
+        api.on_rerun = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "newer attempt could not be confirmed"):
+            self.controller(api, clock).run()
+        self.assertEqual(api.mutations, [("job", 1)])
+        self.assertEqual(clock.now, 240)
+
+    def test_new_manually_cancelled_attempt_stops_after_capacity_retry(self):
+        original = unacquired_job(runner_acquisition_failure=True)
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [original])
+
+        def cancel_new_attempt():
+            api.state = workflow_run(2, conclusion="cancelled")
+            api.history = [original, job(2, attempt=2, execution=2,
+                                         conclusion="cancelled")]
+
+        api.on_rerun = cancel_new_attempt
+        self.assertEqual(self.controller(api).run(), "cancelled")
+        self.assertEqual(api.mutations, [("job", 1)])
+        self.assertGreaterEqual(api.history_reads, 2)
+
+    def test_repeated_capacity_failures_stop_after_three_retries(self):
+        api = FakeAPI(workflow_run(conclusion="cancelled"), [
+            unacquired_job(runner_acquisition_failure=True)])
+        clock = FakeClock()
+
+        def fail_to_acquire_again():
+            attempt = api.state["run_attempt"] + 1
+            api.state = workflow_run(attempt, conclusion="cancelled")
+            api.history.append(unacquired_job(
+                attempt, run_attempt=attempt, runner_acquisition_failure=True,
+                started_at=f"2026-12-02T{attempt:02d}:00:00Z",
+                completed_at=f"2026-12-02T{attempt:02d}:15:00Z"))
+
+        api.on_rerun = fail_to_acquire_again
+        self.assertEqual(self.controller(api, clock).run(), "exhausted")
+        self.assertEqual(api.mutations, [("job", 1), ("job", 2), ("job", 3)])
+        self.assertEqual(api.state["run_attempt"], 4)
+        self.assertEqual(clock.sleeps, [60, 120, 240])
+
     def test_forbidden_post_does_not_wait_or_repeat(self):
         api = FakeAPI()
         clock = FakeClock()
@@ -526,6 +681,107 @@ class RetryControllerTest(unittest.TestCase):
 
 
 class RetryGitHubAPITest(unittest.TestCase):
+    acquisition_annotation = {
+        "annotation_level": "failure",
+        "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+    }
+
+    def test_jobs_verify_runner_acquisition_annotation_and_cache_positive_proof(self):
+        api = retry_jobs.GitHub(REPOSITORY, "test-token")
+
+        def request(method, path, data=None):
+            if path.startswith(f"/actions/runs/{RUN_ID}/jobs?"):
+                return {"jobs": [unacquired_job()]}
+            self.assertEqual((method, path), (
+                "GET", "/check-runs/1/annotations?per_page=100&page=1"))
+            return [self.acquisition_annotation]
+
+        api.request = Mock(side_effect=request)
+        for _ in range(2):
+            result = api.jobs(RUN_ID)
+            self.assertTrue(result[0]["runner_acquisition_failure"])
+            self.assertEqual(result[0]["conclusion"], "cancelled")
+        annotation_requests = [call for call in api.request.call_args_list
+                               if call.args[1].startswith("/check-runs/")]
+        self.assertEqual(len(annotation_requests), 1)
+
+    def test_acquisition_proof_propagates_to_copied_execution_records(self):
+        api = retry_jobs.GitHub(REPOSITORY, "test-token")
+        original = unacquired_job(1, run_id=RUN_ID)
+        clone = {**original, "id": 2, "run_attempt": 2,
+                 "check_run_url": f"https://api.github.com/repos/{REPOSITORY}/check-runs/2"}
+        api.request = Mock(side_effect=[[], [self.acquisition_annotation]])
+        result = api.classify_cancellations([clone, original])
+        self.assertTrue(all(item["runner_acquisition_failure"] for item in result))
+        plan = retry_jobs.plan_retries(result)
+        self.assertEqual(plan["counts"][original["name"]], 1)
+        self.assertEqual(ids(plan["candidates"]), {2})
+        api.classify_cancellations([original, clone])
+        self.assertEqual(api.request.call_count, 2)
+
+    def test_acquisition_proof_does_not_apply_to_another_run(self):
+        api = retry_jobs.GitHub(REPOSITORY, "test-token")
+        original = unacquired_job(1, run_id=RUN_ID)
+        other_run = unacquired_job(2, run_id=RUN_ID + 1)
+        api.request = Mock(side_effect=[[self.acquisition_annotation], []])
+        result = api.classify_cancellations([original, other_run])
+        self.assertTrue(result[0]["runner_acquisition_failure"])
+        self.assertFalse(result[1].get("runner_acquisition_failure", False))
+
+    def test_unassigned_shape_is_required_before_looking_up_annotations(self):
+        invalid = [
+            {"runner_id": 123}, {"runner_name": "hosted-runner"},
+            {"steps": [{"name": "Checkout", "status": "completed"}]},
+            {"steps": None}, {"status": "queued"}, {"conclusion": "failure"},
+            {"completed_at": None},
+        ]
+        for overrides in invalid:
+            with self.subTest(overrides=overrides):
+                api = retry_jobs.GitHub(REPOSITORY, "test-token")
+                api.request = Mock()
+                result = api.classify_cancellations([unacquired_job(**overrides)])
+                self.assertFalse(result[0].get("runner_acquisition_failure", False))
+                api.request.assert_not_called()
+
+    def test_check_run_url_must_belong_to_the_same_github_repository(self):
+        invalid = [
+            None, "", "https://attacker.invalid/check-runs/1",
+            "https://api.github.com/repos/other/repository/check-runs/1",
+            f"http://api.github.com/repos/{REPOSITORY}/check-runs/1",
+            f"https://api.github.com/repos/{REPOSITORY}/check-runs/1?redirect=other",
+            f"https://api.github.com/repos/{REPOSITORY}/check-runs/../1",
+        ]
+        for url in invalid:
+            with self.subTest(url=url):
+                api = retry_jobs.GitHub(REPOSITORY, "test-token")
+                api.request = Mock()
+                result = api.classify_cancellations([unacquired_job(check_run_url=url)])
+                self.assertFalse(result[0].get("runner_acquisition_failure", False))
+                api.request.assert_not_called()
+
+    def test_only_the_exact_failure_annotation_is_runner_acquisition_proof(self):
+        for annotation in (
+                {"annotation_level": "failure", "message": "The operation was canceled."},
+                {**self.acquisition_annotation, "annotation_level": "notice"},
+                {**self.acquisition_annotation,
+                 "message": "Possible cause: " + self.acquisition_annotation["message"]}):
+            with self.subTest(annotation=annotation):
+                api = retry_jobs.GitHub(REPOSITORY, "test-token")
+                api.request = Mock(return_value=[annotation])
+                result = api.classify_cancellations([unacquired_job()])
+                self.assertFalse(result[0].get("runner_acquisition_failure", False))
+
+    def test_annotations_are_paginated_and_empty_results_are_not_cached(self):
+        api = retry_jobs.GitHub(REPOSITORY, "test-token")
+        notices = [{"annotation_level": "notice", "message": "Capacity notice"}] * 100
+        api.request = Mock(side_effect=[[], notices, [self.acquisition_annotation]])
+        first = api.classify_cancellations([unacquired_job()])
+        self.assertFalse(first[0].get("runner_acquisition_failure", False))
+        second = api.classify_cancellations([unacquired_job()])
+        self.assertTrue(second[0]["runner_acquisition_failure"])
+        self.assertEqual(api.request.call_args_list[-1].args, (
+            "GET", "/check-runs/1/annotations?per_page=100&page=2"))
+
     def test_dependency_workflow_is_loaded_at_immutable_sha_and_cached(self):
         api = retry_jobs.GitHub(REPOSITORY, "test-token")
         source = """name: Test Flutter Android and iOS
