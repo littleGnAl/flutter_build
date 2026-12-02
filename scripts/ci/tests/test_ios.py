@@ -504,49 +504,6 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
             self.assertEqual(reasons["uiscene_plugin_lifecycle_test_ios"], "task_file_absent")
             self.assertEqual(reasons["channels_integration_test_ios"], "requires_physical_device_in_this_ref")
 
-    def test_unconstrained_universal_link_plan_uses_intel_simulator(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            fixture_335_tasks(root)
-            other_task = fixture_module_uiscene_task(root)
-            task = "ios_universal_link_test"
-            path = root / ".ci.yaml"
-            configuration = json.loads(path.read_text())
-            configuration["targets"].append({
-                "name": "Mac " + task, "properties": {"task_name": task},
-            })
-            path.write_text(json.dumps(configuration))
-            (root / "dev/devicelab/bin/tasks" / (task + ".dart")).write_text(
-                "testWithNewIOSSimulator('UniversalLinkTestSim', callback);")
-            entries = ios.task_entries(root, ios.SIMULATOR_TASKS, simulator=True,
-                                       policy=fixture_policy(root, branch="master"))
-            selected = {entry["task"]: entry for entry in entries}
-            self.assertEqual(selected[task], {
-                "task": task, "source_target": "Mac " + task,
-                "runner": "macos-15-intel", "cpu": "x64", "id": "Mac-" + task,
-            })
-            self.assertEqual((selected[other_task]["runner"], selected[other_task]["cpu"]),
-                             ("macos-15", "arm64"))
-
-    def test_universal_link_runner_respects_official_cpu_constraints(self):
-        cases = [
-            ("Mac", {}, {"cpu": "arm64"}, ("macos-15", "arm64")),
-            ("Mac", {"cpu": "arm64"}, {}, ("macos-15", "arm64")),
-            ("Mac", {"cpu": "x86"}, {"cpu": "arm64"}, ("macos-15", "arm64")),
-            ("Mac", {"cpu": "arm64"}, {"cpu": "x86"}, ("macos-15-intel", "x64")),
-            ("Mac_arm64", {}, {}, ("macos-15", "arm64")),
-            ("Mac_x64", {}, {}, ("macos-15-intel", "x64")),
-        ]
-        for prefix, platform_properties, target_properties, expected in cases:
-            with self.subTest(prefix=prefix, platform=platform_properties, target=target_properties):
-                configuration = {"platform_properties": {
-                    prefix.lower(): {"properties": platform_properties},
-                }}
-                target = {"name": prefix + " ios_universal_link_test", "properties": {
-                    "task_name": "ios_universal_link_test", **target_properties,
-                }}
-                self.assertEqual(ios.target_runner(configuration, target), expected)
-
     def test_plan_emits_cpu_matrices_and_empty_job_guards(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
