@@ -246,7 +246,15 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
     # Establish association after XCTest installs the target. This fixture
     # only succeeds when a real system URL request launches the stopped app
     # and the probe reaches Dart; it never writes OS approval or AASA caches.
-    standalone_readiness = r"""    let associationProbe = URL(string: "https://flutter-dashboard.appspot.com/invalid_cold")!
+    standalone_readiness = r"""    // Complete the warm test's normal startup before adding an association probe.
+    // A never-launched app's first system cold start is a separate scenario.
+    app.launch()
+    guard app.staticTexts["Home Page"].waitForExistence(timeout: 10) else {
+      print("Universal Link fixture initial launch: \(app.debugDescription)")
+      XCTFail("Universal Link fixture could not complete the normal Home Page launch")
+      return
+    }
+    let associationProbe = URL(string: "https://flutter-dashboard.appspot.com/invalid_cold")!
     if app.state != .notRunning {
       app.terminate()
     }
@@ -284,6 +292,7 @@ def patch_warm_universal_link_delivery(content, *, preserve_warm_process=False):
       if probeForeground {
         let routeTimeout = max(0, min(10, associationDeadline - ProcessInfo.processInfo.systemUptime))
         guard app.staticTexts[associationProbe.absoluteString].waitForExistence(timeout: routeTimeout) else {
+          print("Universal Link fixture route failure: \(app.debugDescription)")
           XCTFail("System delivered the association probe to Runner, but its exact Dart route was missing; refusing to retry")
           return
         }
@@ -359,6 +368,20 @@ def patch_simulator_association_diagnostics(content):
     // flutter_build: capture association diagnostics before teardown.
     final String? logDirectory = Platform.environment['FLUTTER_LOGS_DIR'];
     if (logDirectory != null) {
+      // Collect the app separately so a slow system-wide query cannot hide
+      // first-frame failures or startup errors from the Actions job log.
+      try {
+        final ProcessResult runner = await Process.run('xcrun', <String>[
+          'simctl', 'spawn', deviceId, 'log', 'show', '--style', 'compact',
+          '--info', '--debug', '--last', '15m', '--predicate', 'process == "Runner"',
+        ]).timeout(const Duration(seconds: 30));
+        final String runnerLog =
+            'xcrun exit: ${runner.exitCode}\n${runner.stdout}\n${runner.stderr}\n';
+        File(path.join(logDirectory, 'simulator-runner-$deviceId.log')).writeAsStringSync(runnerLog);
+        print('Runner startup and deep-link diagnostics:\n$runnerLog');
+      } catch (error) {
+        print('Could not collect Runner diagnostics: $error');
+      }
       try {
         final ProcessResult association = await Process.run('xcrun', <String>[
           'simctl', 'spawn', deviceId, 'log', 'show', '--style', 'compact',

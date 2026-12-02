@@ -217,8 +217,11 @@ class IOSCITests(unittest.TestCase):
         target, suffix = target.split('  func testWarmStartCustomScheme', 1)
         self.assertEqual(prefix, before.split('  func testWarmStartUniversalLink', 1)[0])
         self.assertEqual(suffix, before.split('  func testWarmStartCustomScheme', 1)[1])
-        self.assertEqual(target.count('app.launch()'), 1)
-        fixture, measured = target.split('    app.launch()\n', 1)
+        self.assertEqual(target.count('app.launch()'), 2)
+        fixture, measured = target.rsplit('    app.launch()\n', 1)
+        self.assertLess(fixture.index('app.launch()'), fixture.index('app.staticTexts["Home Page"]'))
+        self.assertLess(fixture.index('app.staticTexts["Home Page"]'), fixture.index('app.terminate()'))
+        self.assertLess(fixture.index('app.terminate()'), fixture.index('XCUIDevice.shared.system.open(associationProbe)'))
         self.assertIn('https://flutter-dashboard.appspot.com/invalid_cold', fixture)
         self.assertIn('guard app.wait(for: .notRunning, timeout: 10)', fixture)
         self.assertIn('if app.state == .notRunning {\n        XCUIDevice.shared.system.open(associationProbe)', fixture)
@@ -251,7 +254,7 @@ class IOSCITests(unittest.TestCase):
   }
 """
         after = ios.patch_warm_universal_link_delivery(before, preserve_warm_process=True)
-        fixture = after.split('    app.launch()\n', 1)[0]
+        fixture = after.rsplit('    app.launch()\n', 1)[0]
         self.assertIn('systemUptime + 600', fixture)
         self.assertIn('while ProcessInfo.processInfo.systemUptime < associationDeadline', fixture)
         self.assertIn('case .runningBackground, .runningBackgroundSuspended:\n          observedLaunch = true', fixture)
