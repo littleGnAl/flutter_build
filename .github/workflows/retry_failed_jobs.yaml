@@ -1,0 +1,44 @@
+name: Retry failed Flutter test jobs
+
+on:
+  workflow_run:
+    workflows:
+      - Test Flutter Android and iOS
+      - Test Flutter iOS
+      - Test Flutter Android
+      - Test Flutter Android tools
+      - Test Flutter Android goldens
+      - Verify automatic job retries
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Existing test workflow run to monitor and retry
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: retry-test-jobs-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    # Never load privileged controller code from the tested branch or a fork.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ci-python
+      - name: Retry each failed job at most three times
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        run: python3 scripts/ci/retry_jobs.py --run-id "$TARGET_RUN_ID"
