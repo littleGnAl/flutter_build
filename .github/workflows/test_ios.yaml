@@ -115,7 +115,6 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix: ${{ fromJSON(needs.resolve.outputs.native) }}
     env:
       FLUTTER_ROOT: ${{ github.workspace }}/flutter
@@ -163,7 +162,6 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix: ${{ fromJSON(needs.resolve.outputs.simulator) }}
     env:
       FLUTTER_ROOT: ${{ github.workspace }}/flutter
@@ -212,7 +210,6 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix: ${{ fromJSON(needs.resolve.outputs.baseline) }}
     env:
       FLUTTER_ROOT: ${{ github.workspace }}/flutter
