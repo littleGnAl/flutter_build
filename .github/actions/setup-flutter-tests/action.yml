@@ -7,15 +7,21 @@ inputs:
   flutter_sha:
     description: Resolved Flutter commit SHA
     required: true
+  baseline_sha:
+    description: Official merge base already selected for a golden comparison
+    default: ''
+  android_ndk:
+    description: Prepare the NDK required by the Android Gradle tasks
+    default: 'false'
   engine:
     description: Sync the Engine dependencies for source builds
     default: 'false'
 outputs:
   baseline_sha:
-    description: Official upstream merge base used to bootstrap Dart and SDK tools
+    description: Official upstream merge base used for regression baselines
     value: ${{ steps.baseline.outputs.baseline_sha }}
   engine_hash:
-    description: Official prebuilt bootstrap Engine content hash
+    description: Published bootstrap Engine from the release pin or upstream version policy
     value: ${{ steps.baseline.outputs.engine_hash }}
 runs:
   using: composite
@@ -28,10 +34,19 @@ runs:
         path: flutter
         fetch-depth: 0
         persist-credentials: false
+    - name: Set the CI Git identity for temporary test repositories
+      shell: bash
+      run: |
+        echo "GIT_AUTHOR_NAME=Flutter CI" >> "$GITHUB_ENV"
+        echo "GIT_AUTHOR_EMAIL=flutter-ci@users.noreply.github.com" >> "$GITHUB_ENV"
+        echo "GIT_COMMITTER_NAME=Flutter CI" >> "$GITHUB_ENV"
+        echo "GIT_COMMITTER_EMAIL=flutter-ci@users.noreply.github.com" >> "$GITHUB_ENV"
     - name: Select a public bootstrap Engine
       id: baseline
       shell: bash
-      run: python3 scripts/ci/prepare_checkout.py --root flutter --results test-results
+      env:
+        PINNED_BASELINE: ${{ inputs.baseline_sha }}
+      run: python3 scripts/ci/prepare_checkout.py --root flutter --results test-results --baseline "$PINNED_BASELINE"
     - name: Install Linux test libraries
       if: runner.os == 'Linux'
       shell: bash
@@ -40,10 +55,24 @@ runs:
         sudo apt-get install -y clang cmake ninja-build pkg-config curl unzip zip xvfb openbox \
           libgtk-3-dev libglu1-mesa libx11-dev libxi-dev libxrandr-dev libxrender-dev \
           libxcursor-dev libxinerama-dev libasound2-dev libgl1-mesa-dev libgles2-mesa-dev libvulkan-dev
+    - name: Use the Google Cloud Maven Central mirror for Android builds
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        gradle_home="$RUNNER_TEMP/gradle-cache"
+        mkdir -p "$gradle_home/init.d"
+        cp "$GITHUB_ACTION_PATH/android-repositories.gradle" "$gradle_home/init.d/"
+        echo "GRADLE_USER_HOME=$gradle_home" >> "$GITHUB_ENV"
     - uses: actions/setup-java@v4
       with:
         distribution: temurin
         java-version: '25'
+    - name: Prepare and verify the source revision's Android NDK
+      if: inputs.android_ndk == 'true'
+      shell: bash
+      env:
+        GOLDEN_BASELINE: ${{ inputs.baseline_sha }}
+      run: python3 scripts/ci/android.py prepare-ndk --baseline "$GOLDEN_BASELINE"
     - name: Prepare SDK tools
       shell: bash
       run: |
@@ -64,15 +93,18 @@ runs:
       if: inputs.engine == 'true'
       shell: bash
       run: |
-        git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/flutter-depot-tools"
-        echo "$RUNNER_TEMP/flutter-depot-tools" >> "$GITHUB_PATH"
+        git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+        echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
     - name: Ensure macOS Ninja is available
       if: inputs.engine == 'true' && runner.os == 'macOS'
       shell: bash
       run: |
-        if ! command -v ninja >/dev/null; then
+        if ! brew list --versions ninja >/dev/null 2>&1; then
           brew install ninja
         fi
+        ninja_bin="$(brew --prefix ninja)/bin"
+        "$ninja_bin/ninja" --version
+        echo "$ninja_bin" >> "$GITHUB_PATH"
     - name: Prepare the public Metal compiler component
       if: inputs.engine == 'true' && runner.os == 'macOS'
       shell: bash

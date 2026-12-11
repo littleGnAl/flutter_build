@@ -1,0 +1,57 @@
+name: Build Android app engine
+on:
+  workflow_call:
+    inputs:
+      flutter_repo:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
+      mode:
+        type: string
+        required: true
+      artifact:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    # The shared debug host tools also have to run on the Ubuntu 22.04 golden runners.
+    runs-on: ${{ inputs.mode == 'debug' && 'ubuntu-22.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    env:
+      MODE: ${{ inputs.mode }}
+      ARTIFACT: ${{ inputs.artifact }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-linux-disk-space
+      - uses: ./.github/actions/setup-flutter-tests
+        with:
+          flutter_repo: ${{ inputs.flutter_repo }}
+          flutter_sha: ${{ inputs.sha }}
+          engine: 'true'
+      - name: Build matching Android and host engines
+        run: python3 scripts/ci/android.py build-app --mode "$MODE" --expected-artifact "$ARTIFACT"
+      - name: Package self-contained runtime outputs
+        run: |
+          python3 scripts/ci/android.py validate-app --modes "$MODE"
+          tar --dereference -C flutter/engine/src --exclude='*/obj' --exclude='*/.ninja_deps' --exclude='*/.ninja_log' -czf "$ARTIFACT.tar.gz" "out/ci/android_${MODE}_x64" "out/ci/host_${MODE}_test"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ inputs.artifact }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-app-build-${{ inputs.sha }}-${{ inputs.mode }}-logs
+          path: test-results
+          retention-days: 14
+          overwrite: true

@@ -1,8 +1,19 @@
-name: Test Flutter all supported suites
-run-name: Flutter tests · ${{ inputs.flutter_repo }}@${{ inputs.flutter_ref }}
+name: Test Flutter Android and iOS
+run-name: Flutter ${{ inputs.test_suite }} tests · ${{ inputs.flutter_repo }}@${{ inputs.flutter_ref }}
 on:
   workflow_dispatch:
     inputs:
+      test_suite:
+        description: Test suites to run
+        default: all
+        required: true
+        type: choice
+        options:
+          - all
+          - android
+          - ios
+          - android-tools
+          - android-goldens
       flutter_repo:
         description: Flutter repository
         default: littleGnAl/flutter
@@ -30,6 +41,15 @@ jobs:
           FLUTTER_REPO_INPUT: ${{ inputs.flutter_repo }}
           FLUTTER_REF_INPUT: ${{ inputs.flutter_ref }}
         run: python3 scripts/ci/resolve_ref.py --repo "$FLUTTER_REPO_INPUT" --ref "$FLUTTER_REF_INPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.flutter_repo }}
+          ref: ${{ steps.ref.outputs.sha }}
+          path: flutter
+          persist-credentials: false
+      - uses: ./.github/actions/setup-official-ci
+        with:
+          artifact-name: official-ci-policy-${{ steps.ref.outputs.sha }}
       - name: Record revision
         env:
           SOURCE_SHA: ${{ steps.ref.outputs.sha }}
@@ -45,29 +65,38 @@ jobs:
           PY
   android:
     needs: resolve
+    if: inputs.test_suite == 'all' || inputs.test_suite == 'android'
     uses: ./.github/workflows/test_android.yaml
     with:
+      suites: all
       flutter_repo: ${{ inputs.flutter_repo }}
       flutter_ref: ${{ inputs.flutter_ref }}
       resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
   ios:
     needs: resolve
+    if: inputs.test_suite == 'all' || inputs.test_suite == 'ios'
     uses: ./.github/workflows/test_ios.yaml
     with:
       flutter_repo: ${{ inputs.flutter_repo }}
       flutter_ref: ${{ inputs.flutter_ref }}
       resolved_sha: ${{ needs.resolve.outputs.sha }}
-  sdk:
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
+  android-tools:
     needs: resolve
-    uses: ./.github/workflows/test_sdk.yaml
+    if: inputs.test_suite == 'all' || inputs.test_suite == 'android' || inputs.test_suite == 'android-tools'
+    uses: ./.github/workflows/test_android_tools.yaml
     with:
       flutter_repo: ${{ inputs.flutter_repo }}
       flutter_ref: ${{ inputs.flutter_ref }}
       resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}
   android-goldens:
     needs: resolve
+    if: inputs.test_suite == 'android-goldens'
     uses: ./.github/workflows/test_android_goldens.yaml
     with:
       flutter_repo: ${{ inputs.flutter_repo }}
       flutter_ref: ${{ inputs.flutter_ref }}
       resolved_sha: ${{ needs.resolve.outputs.sha }}
+      ci_policy_artifact: official-ci-policy-${{ needs.resolve.outputs.sha }}

@@ -58,9 +58,4 @@ stops that session but a later target completion event can start another one.
 ## Verification
 
 Run `python3 -m unittest discover -s scripts/ci/tests` and actionlint before
-deployment. `Verify automatic job retries` is a short manual integration check:
-with `failures_before_success: 3`, the probe should fail three times, succeed on
-its fourth execution, and leave the independent stable job at one execution.
-Using `4` instead verifies that the controller stops after the retry budget is
-exhausted and leaves the probe failed. These intentional failures are confined
-to the verification workflow.
+deployment.

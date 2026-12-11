@@ -24,7 +24,6 @@ ALLOWED_WORKFLOWS = {
     ".github/workflows/test_android.yaml",
     ".github/workflows/test_android_tools.yaml",
     ".github/workflows/test_android_goldens.yaml",
-    ".github/workflows/verify_job_retries.yaml",
 }
 RETRYABLE = {"failure", "timed_out"}
 ACQUISITION_ERROR = "The job was not acquired by Runner of type hosted even after multiple attempts"

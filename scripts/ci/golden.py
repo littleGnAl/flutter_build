@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare Android screenshots with a separately built official merge-base."""
+"""Compare target Android screenshots with an independent capture at the official merge base."""
 from __future__ import annotations
 import argparse
+from contextlib import contextmanager, ExitStack, nullcontext
 import difflib
 import hashlib
 import json
@@ -12,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 SUITES = (
@@ -45,25 +47,42 @@ def capture_actuals(source):
     return source.replace(anchor, anchor + addition, 1)
 
 
-def source_matrix(root):
+def source_matrix(root, policy=None, unavailable=None):
     import yaml
-    from android import avd_configuration, dependency
+    from android import avd_dependencies, dependency
+    if policy is None:
+        from official_ci import Policy
+        policy = Policy.load(root)
 
     ci = yaml.load((root / ".ci.yaml").read_text(), Loader=yaml.BaseLoader)
+    runner = (root / "dev/bots/test.dart").read_text()
+    registered = set(re.findall(r"['\"]([a-z][a-z0-9_]+)['\"]\s*:", runner))
     matrix = []
     for suite in SUITES:
         candidates = [target for target in ci["targets"]
                       if target.get("properties", {}).get("shard") == suite
                       and target["name"].startswith("Linux_android_emu")]
+        if not candidates:
+            if unavailable is not None:
+                unavailable.append({"target": suite, "suite": suite,
+                                    "reason": "no official emulator target in this Flutter revision"})
+            continue
         if len(candidates) != 1:
             raise ValueError(f"Expected one official emulator target for {suite}")
         target = candidates[0]
+        if reason := policy.rejection(target, ci):
+            if unavailable is not None:
+                unavailable.append({"target": target["name"], "suite": suite, "reason": reason})
+            continue
+        if suite not in registered:
+            raise ValueError(f"Official emulator target has no registered runner for {suite}")
         platform = target["name"].split()[0].lower()
         platform_props = ci["platform_properties"][platform]["properties"]
-        avd_version = (dependency(target["properties"], "android_virtual_device")
-                       or dependency(platform_props, "android_virtual_device"))
-        avd = avd_configuration(avd_version)
-        matrix.append({"suite": suite, **avd})
+        avd = avd_dependencies(target["properties"], platform_props)
+        jdk = dependency(target["properties"], "open_jdk") or dependency(platform_props, "open_jdk")
+        if not jdk or not jdk.startswith("version:"):
+            raise ValueError(f"No supported JDK dependency for {suite}")
+        matrix.append({"suite": suite, "jdk": jdk.removeprefix("version:"), **avd})
     return {"include": matrix}
 
 
@@ -102,7 +121,7 @@ def maven_repository(root, destination):
 
 
 class Golden:
-    def __init__(self, root, outputs, suite):
+    def __init__(self, root, outputs, suite, engine_artifacts=Path("engine-artifacts")):
         self.root, self.outputs, self.suite = root.resolve(), outputs.resolve(), suite
         self.outputs.mkdir(parents=True, exist_ok=True)
         self.android = Path(__file__).with_name("android.py").resolve()
@@ -111,6 +130,8 @@ class Golden:
         self.project = self.root / "dev/integration_tests" / project
         self.source = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         self.baseline = os.environ["FLUTTER_BASELINE_SHA"]
+        self.engine_artifacts = engine_artifacts.resolve()
+        self.installed_engine = None
 
     def run(self, command, *, cwd=None, env=None, log="run.log", check=True):
         command = list(map(str, command))
@@ -118,21 +139,109 @@ class Golden:
         with (self.outputs / log).open("a") as output:
             output.write("$ " + shlex.join(command) + "\n")
             output.flush()
-            process = subprocess.Popen(command, cwd=cwd or self.root, env=env,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, errors="replace")
-            assert process.stdout is not None
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                output.write(line)
-                output.flush()
-            result = process.wait()
+            with subprocess.Popen(command, cwd=cwd or self.root, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="replace") as process:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    output.write(line)
+                    output.flush()
+                result = process.wait()
         if result and check:
             raise subprocess.CalledProcessError(result, command)
         return result
 
     def android_command(self, *arguments):
         self.run([sys.executable, self.android, "--flutter-root", self.root, *arguments])
+
+    @contextmanager
+    def temporary_patch(self, file, original, patched, artifact):
+        relative = str(file.relative_to(self.root))
+        (self.outputs / artifact).write_text("".join(difflib.unified_diff(
+            original.splitlines(keepends=True), patched.splitlines(keepends=True),
+            fromfile=relative, tofile=relative)))
+        try:
+            file.write_text(patched)
+            yield
+        finally:
+            file.write_text(original)
+
+    def local_comparator(self, *, capture=False):
+        comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
+        original = comparator.read_text()
+        anchor = "final String testScriptDir = path.dirname(testScriptPath);"
+        if original.count(anchor) != 1:
+            raise ValueError("Android golden comparator changed; cannot locate the source driver's directory")
+        patched = original.replace(anchor, "final String testScriptDir = "
+                                   "io.Platform.environment['FLUTTER_GOLDEN_DRIVER_DIR'] ?? path.dirname(testScriptPath);")
+        if capture:
+            patched = capture_actuals(patched)
+        patch = "capture-actuals.patch" if capture else "baseline-comparator.patch"
+        return self.temporary_patch(comparator, original, patched, patch)
+
+    def instrumented_texture_capture(self):
+        if self.suite != "android_hardware_smoke_opengles_instrumented_tests":
+            return nullcontext()
+        fixture = (self.project / "android/app/src/androidTest/java/com/example/"
+                   "android_hardware_smoke_test/FlutterActivityTest.kt")
+        driver = self.root / "dev/tools/android_driver_extensions/lib/src/backend/android/driver.dart"
+        if not fixture.is_file() or not driver.is_file():
+            return nullcontext()
+        original = fixture.read_text()
+        host = driver.read_text()
+        schedule = "}, SCREENSHOT_CAPTURE_DELAY_MS, TimeUnit.MILLISECONDS)"
+        texture = "Constants.PLATFORM_VIEW_TEXTURE_LAYER_TEST"
+        # This fixture captures the native texture after 200 ms. On a hosted AVD
+        # the visible frame can still contain only the Flutter overlay. Match
+        # the host driver's settling time before the first pixel comparison.
+        if (original.count(schedule) != 1 or f"templateTest({texture})" not in original
+                or "private const val SCREENSHOT_CAPTURE_DELAY_MS = 200L" not in original
+                or "await _waitFor2s();\n    return _AdbScreencap" not in host
+                or "Duration(seconds: 2)" not in host):
+            return nullcontext()
+        delay = f"if (testName == {texture}) 2000L else SCREENSHOT_CAPTURE_DELAY_MS"
+        patched = original.replace(schedule, f"}}, {delay}, TimeUnit.MILLISECONDS)")
+        print("Using the host driver's 2 s screenshot delay for the OpenGL ES texture-layer test", flush=True)
+        return self.temporary_patch(fixture, original, patched, "instrumentation-capture.patch")
+
+    def restore_debug_engine(self):
+        from android import Android, app_artifact_name
+        runner = Android(self.root)
+        name = app_artifact_name(runner.app_recipe("debug"))
+        if name == self.installed_engine:
+            runner.validate_app(["debug"])
+            print(f"Reusing installed engine {name}", flush=True)
+            return name
+
+        archive = self.engine_artifacts / f"{name}.tar.gz"
+        if not archive.is_file():
+            raise ValueError(f"Missing matching debug engine archive: {archive}")
+        out = runner.src / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        current = out / "ci"
+        if current.exists() and self.installed_engine is None:
+            raise ValueError(f"Unexpected pre-existing golden engine output: {current}")
+        # Install a fresh pair together. Overlaying a second tarball could leave
+        # files from the baseline in a target that no longer produces them.
+        with tempfile.TemporaryDirectory(dir=out) as staging:
+            staging = Path(staging)
+            self.run(["tar", "-xzf", archive, "-C", staging])
+            previous = staging / "previous"
+            if self.installed_engine:
+                current.rename(previous)
+            try:
+                (staging / "out/ci").rename(current)
+                runner.validate_app(["debug"])
+            except BaseException:
+                if current.exists():
+                    current.rename(staging / "rejected")
+                if previous.exists():
+                    previous.rename(current)
+                raise
+        self.installed_engine = name
+        print(f"Restored verified engine {name}", flush=True)
+        return name
 
     def checkout(self, revision):
         # Only operate in the dedicated checkout created by setup-flutter-tests.
@@ -141,17 +250,21 @@ class Golden:
             raise ValueError("Golden checkout must be the dedicated workspace/flutter clone")
         self.android_command("restore-flutter-wrapper")
         self.run(["git", "checkout", "--force", "--detach", revision])
-        self.run(["gclient", "sync", "-D", "--no-history", "-j2"])
         actual = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         if actual != revision:
-            raise ValueError("gclient sync moved the pinned golden source revision")
+            raise ValueError(f"Expected golden source revision {revision}, found {actual}")
+        previous = self.installed_engine
+        artifact = self.restore_debug_engine()
+        if previous and previous != artifact:
+            self.run([self.root / "bin/flutter", "clean"], cwd=self.project)
         self.run([self.root / "bin/flutter", "pub", "get"])
         self.run([self.root / "bin/dart", "pub", "get"], cwd=self.root / "dev/bots")
-        self.android_command("build-app", "--mode", "debug")
         self.android_command("install-flutter-wrapper", "--modes", "debug")
+        return artifact
 
     def baseline_images(self):
-        env = {**os.environ, "UPDATE_GOLDENS": "1", "SHARD": self.suite}
+        env = {**os.environ, "UPDATE_GOLDENS": "1", "SHARD": self.suite,
+               "FLUTTER_GOLDEN_DRIVER_DIR": str(self.project / "test_driver")}
         env.pop("SWARMING_TASK_ID", None)
         env.pop("LUCI_CONTEXT", None)
         if not self.hardware:
@@ -180,14 +293,22 @@ class Golden:
             manifest.write_text(original)
 
     def execute(self):
+        from android import monitor_android
+        with ExitStack() as contexts, monitor_android(self.outputs):
+            return self._execute(contexts)
+
+    def _execute(self, contexts):
+        from official_avd import session
         captured = self.outputs / "baseline-images"
         statuses = {}
         metadata = {"suite": self.suite, "target_sha": self.source, "baseline_sha": self.baseline,
-                    "engine_policy": "source Engine built separately for baseline and target",
+                    "engine_artifacts": {},
                     "golden_policy": "same emulator; update enabled only on official baseline"}
         try:
-            self.checkout(self.baseline)
-            self.baseline_images()
+            metadata["engine_artifacts"]["baseline"] = self.checkout(self.baseline)
+            contexts.enter_context(session(self.outputs / "avd"))
+            with self.local_comparator():
+                self.baseline_images()
             directory = self.project / "test_driver"
             inventory = golden_inventory(directory)
             if not inventory:
@@ -197,8 +318,7 @@ class Golden:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(directory / filename, destination)
             metadata["baseline_images"] = inventory
-            self.android_command("restore-flutter-wrapper")
-            self.checkout(self.source)
+            metadata["engine_artifacts"]["target"] = self.checkout(self.source)
             directory = self.project / "test_driver"
             # Reintroduce only references built from the trusted baseline.
             for filename in inventory:
@@ -211,25 +331,16 @@ class Golden:
             env["SHARD"] = self.suite
             actuals = self.outputs / "actual-images"
             env["FLUTTER_GOLDEN_ACTUALS_DIR"] = str(actuals)
-            comparator = self.root / "dev/tools/android_driver_extensions/lib/src/goldens.dart"
-            original = comparator.read_text()
-            patched = capture_actuals(original)
-            (self.outputs / "capture-actuals.patch").write_text("".join(difflib.unified_diff(
-                original.splitlines(keepends=True), patched.splitlines(keepends=True),
-                fromfile=str(comparator.relative_to(self.root)),
-                tofile=str(comparator.relative_to(self.root)))))
-            comparator.write_text(patched)
+            env["FLUTTER_GOLDEN_DRIVER_DIR"] = str(directory)
             if "instrumented" in self.suite:
                 # Direct Gradle calls must also select the source Engine.
                 maven = Path(os.environ.get("RUNNER_TEMP", str(self.outputs))) / ("golden-maven-" + self.suite)
                 env.update(maven_repository(self.root, maven))
-            try:
+            with self.local_comparator(capture=True), self.instrumented_texture_capture():
                 statuses["compare"] = self.run(
                     [self.root / "bin/cache/dart-sdk/bin/dart", "dev/bots/test.dart"],
                     env=env, log="target.log", check=False,
                 )
-            finally:
-                comparator.write_text(original)
             metadata["actual_image_count"] = len(list(actuals.glob("*.png")))
             if not statuses["compare"] and not metadata["actual_image_count"]:
                 raise ValueError("Target shard reported success without comparing screenshots")
@@ -258,12 +369,32 @@ def main():
     selection.add_argument("--suite", choices=SUITES)
     selection.add_argument("--plan", action="store_true")
     parser.add_argument("--flutter-root", type=Path, default=Path(os.environ.get("FLUTTER_ROOT", "flutter")))
+    parser.add_argument("--engine-artifacts", type=Path, default=Path("engine-artifacts"))
     parser.add_argument("--outputs", type=Path, default=Path(os.environ.get("FLUTTER_TEST_OUTPUTS_DIR", "test-results")) / "golden")
     args = parser.parse_args()
     if args.plan:
-        print("matrix=" + json.dumps(source_matrix(args.flutter_root), separators=(",", ":")))
+        excluded = []
+        matrix = source_matrix(args.flutter_root, unavailable=excluded)
+        available = {entry["suite"] for entry in matrix["include"]}
+        unavailable = sorted(set(SUITES) - available)
+        args.outputs.mkdir(parents=True, exist_ok=True)
+        (args.outputs / "plan.json").write_text(json.dumps({
+            "matrix": matrix, "unavailable_in_ref": unavailable, "excluded": excluded,
+        }, indent=2) + "\n")
+        if unavailable:
+            message = "Android golden suites not scheduled for this Flutter revision: " + ", ".join(unavailable)
+            message += "\n" + "\n".join(f"{item['target']}: {item['reason']}" for item in excluded)
+            print(message, file=sys.stderr)
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with Path(summary).open("a") as output:
+                    output.write("\n" + message + "\n")
+        print("matrix=" + json.dumps(matrix, separators=(",", ":")))
+        print("has-tests=" + str(bool(matrix["include"])).lower())
         return 0
-    return Golden(args.flutter_root, args.outputs, args.suite).execute()
+    scheduled = source_matrix(args.flutter_root)
+    if args.suite not in {entry["suite"] for entry in scheduled["include"]}:
+        raise ValueError(f"Android golden suite is not scheduled by the official target CI: {args.suite}")
+    return Golden(args.flutter_root, args.outputs, args.suite, args.engine_artifacts).execute()
 
 
 if __name__ == "__main__":
