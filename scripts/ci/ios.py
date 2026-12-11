@@ -682,16 +682,6 @@ def task_entries(root, candidates, *, simulator=False, unavailable=None, policy=
     return entries
 
 
-def simulator_tasks(root, unavailable=None, policy=None):
-    return list(dict.fromkeys(entry["task"] for entry in task_entries(
-        root, SIMULATOR_TASKS, simulator=True, unavailable=unavailable, policy=policy)))
-
-
-def baseline_tasks(root, unavailable=None, policy=None):
-    return list(dict.fromkeys(entry["task"] for entry in task_entries(
-        root, BASELINE_TASKS, unavailable=unavailable, policy=policy)))
-
-
 def native_suites(build, policy):
     """Use the builder's scheduled suites, including its per-test branch guard."""
     selected = {}
@@ -731,26 +721,18 @@ def coverage_summary(tasks, unavailable):
                 output.write("- `" + item["task"] + "`: " + item["reason"] + "\n")
 
 
-def plan_tasks(root, results, policy=None, *, link_diagnostics=False, only_task=None):
+def plan_tasks(root, results, policy=None, *, only_task=None):
     policy = policy or Policy.load(root)
     unavailable = []
     simulator = task_entries(root, SIMULATOR_TASKS, simulator=True, unavailable=unavailable, policy=policy)
-    if link_diagnostics:
-        simulator = [entry for entry in simulator if entry["task"] in UNIVERSAL_LINK_TEST_SOURCES]
-        missing = set(UNIVERSAL_LINK_TEST_SOURCES) - {entry["task"] for entry in simulator}
-        if missing:
-            raise ValueError("Selected Flutter policy does not schedule: " + ", ".join(sorted(missing)))
-    baseline = [] if link_diagnostics else task_entries(
-        root, BASELINE_TASKS, unavailable=unavailable, policy=policy)
+    baseline = task_entries(root, BASELINE_TASKS, unavailable=unavailable, policy=policy)
     if only_task:
-        if link_diagnostics:
-            raise ValueError("Use only one of --link-diagnostics and --only-task")
         simulator = [entry for entry in simulator if entry["task"] == only_task]
         baseline = [entry for entry in baseline if entry["task"] == only_task]
         if not (simulator or baseline):
             raise ValueError(f"Selected Flutter policy does not schedule: {only_task}")
     plan = {"simulator": {"include": simulator}, "baseline": {"include": baseline},
-            "native": {"include": []} if link_diagnostics or only_task else native_matrix(root, policy),
+            "native": {"include": []} if only_task else native_matrix(root, policy),
             "unavailable": unavailable}
     results.mkdir(parents=True, exist_ok=True)
     (results / "ios-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -883,7 +865,6 @@ def main():
     parser.add_argument("command", choices=("select-xcode", "native", "simulator", "baseline", "diagnostics", "plan"))
     parser.add_argument("--flutter-root", type=Path, default=Path(os.environ.get("FLUTTER_ROOT", "flutter")))
     parser.add_argument("--results", type=Path, default=Path(os.environ.get("FLUTTER_TEST_OUTPUTS_DIR", "test-results")))
-    parser.add_argument("--link-diagnostics", action="store_true")
     parser.add_argument("--only-task")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--extension-safe", action="store_true")
@@ -900,14 +881,13 @@ def main():
         diagnostics(results)
         return 0
     if args.command == "plan":
-        plan_tasks(root, results, link_diagnostics=args.link_diagnostics, only_task=args.only_task)
+        plan_tasks(root, results, only_task=args.only_task)
         return 0
     os.environ["FLUTTER_TEST_OUTPUTS_DIR"] = str(results)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if args.command == "native":
         prepare_native_tools(results)
-    if args.command == "native":
         return run_native(root, results, args.jobs, args.extension_safe)
     if not args.task or not args.source_target:
         parser.error("simulator/baseline requires --task and --source-target")

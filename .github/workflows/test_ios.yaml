@@ -17,10 +17,6 @@ on:
         description: Installed Xcode version; empty selects newest stable image installation
         type: string
         default: ''
-      link_diagnostics:
-        description: Run only the Universal Link and UIScene simulator jobs
-        type: boolean
-        default: false
       only_task:
         description: Optional exact iOS DeviceLab task to run
         type: string
@@ -44,10 +40,6 @@ on:
       xcode_version:
         type: string
         default: ''
-      link_diagnostics:
-        type: boolean
-        default: false
-
       only_task:
         type: string
         default: ''
@@ -93,11 +85,9 @@ jobs:
       - name: Plan tasks available in the selected Flutter revision
         id: plan
         env:
-          LINK_DIAGNOSTICS: ${{ inputs.link_diagnostics }}
           ONLY_TASK: ${{ inputs.only_task }}
         run: |
           args=()
-          if [[ "$LINK_DIAGNOSTICS" == true ]]; then args+=(--link-diagnostics); fi
           if [[ -n "$ONLY_TASK" ]]; then args+=(--only-task "$ONLY_TASK"); fi
           python3 scripts/ci/ios.py plan --flutter-root flutter --results test-results "${args[@]}"
       - uses: actions/upload-artifact@v4

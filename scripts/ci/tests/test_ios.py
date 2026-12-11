@@ -494,9 +494,11 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
             simulator, baseline = fixture_335_tasks(root)
             policy = fixture_policy(root)
             unavailable = []
-            self.assertEqual(ios.simulator_tasks(root, unavailable=unavailable, policy=policy), simulator)
-            self.assertEqual(ios.baseline_tasks(root, policy=policy), baseline)
-            entries = ios.task_entries(root, ios.SIMULATOR_TASKS, simulator=True, policy=policy)
+            entries = ios.task_entries(root, ios.SIMULATOR_TASKS, simulator=True,
+                                       unavailable=unavailable, policy=policy)
+            self.assertEqual([entry["task"] for entry in entries], simulator)
+            baseline_entries = ios.task_entries(root, ios.BASELINE_TASKS, policy=policy)
+            self.assertEqual([entry["task"] for entry in baseline_entries], baseline)
             runners = {entry["task"]: entry["runner"] for entry in entries}
             self.assertEqual(runners["native_assets_ios_simulator"], "macos-15")
             self.assertEqual(runners["hot_mode_dev_cycle_ios_simulator"], "macos-15-intel")
@@ -540,9 +542,13 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
             path.write_text(json.dumps(config))
             removed = "Mac_arm64 module_test_ios"
             policy = fixture_policy(root, removed={removed})
-            self.assertEqual(ios.simulator_tasks(root, policy=policy), ["native_assets_ios_simulator"])
-            self.assertNotIn("module_test_ios", ios.baseline_tasks(root, policy=policy))
-            self.assertIn("hot_mode_dev_cycle_ios_simulator", ios.simulator_tasks(root, policy=fixture_policy(root, branch="master")))
+            plan = ios.plan_tasks(root, root / "results", policy=policy)
+            self.assertEqual([entry["task"] for entry in plan["simulator"]["include"]],
+                             ["native_assets_ios_simulator"])
+            self.assertNotIn("module_test_ios", [entry["task"] for entry in plan["baseline"]["include"]])
+            master = ios.plan_tasks(root, root / "results", policy=fixture_policy(root, branch="master"))
+            self.assertIn("hot_mode_dev_cycle_ios_simulator",
+                          [entry["task"] for entry in master["simulator"]["include"]])
 
     def test_unscheduled_new_simulator_source_does_not_add_a_case(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -551,13 +557,14 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
             task = root / "dev/devicelab/bin/tasks/new_simulator_test.dart"
             task.write_text("testWithNewIOSSimulator('sim', callback);")
             policy = fixture_policy(root)
-            self.assertNotIn("new_simulator_test", ios.simulator_tasks(root, policy=policy))
+            entries = ios.task_entries(root, ios.SIMULATOR_TASKS, simulator=True, policy=policy)
+            self.assertNotIn("new_simulator_test", [entry["task"] for entry in entries])
             path = root / ".ci.yaml"
             config = json.loads(path.read_text())
             config["targets"].append({"name": "Mac_arm64 new_simulator_test", "properties": {"task_name": "new_simulator_test"}})
             path.write_text(json.dumps(config))
             with self.assertRaisesRegex(ValueError, "build-mode review"):
-                ios.simulator_tasks(root, policy=fixture_policy(root))
+                ios.task_entries(root, ios.SIMULATOR_TASKS, simulator=True, policy=fixture_policy(root))
 
     def test_module_uiscene_plans_and_runs_only_when_officially_scheduled(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -586,7 +593,8 @@ expect(output, contains('Built build/ios/iphoneos/Runner.app'));
                 "--results-file", str(results / (task + "-devicelab.json"))])
             self.assertEqual(run.call_args.kwargs["env"]["FLUTTER_LOGS_DIR"], str(results.resolve()))
             unscheduled = fixture_policy(root, branch="master", removed={"Mac " + task})
-            self.assertNotIn(task, ios.simulator_tasks(root, policy=unscheduled))
+            plan = ios.plan_tasks(root, results, policy=unscheduled)
+            self.assertNotIn(task, [entry["task"] for entry in plan["simulator"]["include"]])
 
     def test_native_scope_respects_builder_and_per_test_branch_filters(self):
         build = fixture_build()
