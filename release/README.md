@@ -1,66 +1,84 @@
-# 下载并合并 Release 产物
+# Download and merge release artifacts
 
-从 GitHub Release 的 **Assets** 下载 `merge_release.sh`，在脚本所在目录运行下列命令。无需克隆构建仓库。脚本把同一 Engine 版本的附件合并到本地目录，默认输出到 `dist/`，不会上传文件或修改 Flutter SDK。
+Download `merge_release.sh` from the **Assets** section of the GitHub release. Run the commands
+below from the directory where you saved the script. You can use it without cloning the repository.
 
-## 环境依赖
+The script combines artifacts for a single Flutter engine version into a local directory
+(`dist/` by default). It leaves your Flutter SDK untouched and does not upload any files.
 
-- macOS 或 Linux，安装 `sh`、`unzip` 和 `zip`（Info-ZIP）。
-- 在线下载需要 [GitHub CLI](https://cli.github.com/)。可用 `gh auth login` 登录，CI 可设置只读的 `GH_TOKEN`。
-- 如果附件包含 `SHA256SUMS`，还需要 `shasum`。请为下载、解压和输出预留磁盘空间。
+## Requirements
 
-## 快速开始
+- On macOS or Linux, install `sh` and the Info-ZIP utilities `unzip` and `zip`.
+- To download assets, install the [GitHub CLI](https://cli.github.com/) and sign in with
+  `gh auth login`. In CI, you can set `GH_TOKEN` to a read-only token.
+- If the release includes `SHA256SUMS`, install `shasum`.
+- Allow enough disk space for downloads, extraction, and the merged files.
 
-将 `TAG` 换成当前 Release 的标签。Android 附件通常包含 Maven 路径，脚本可从 `1.0.0-<ENGINE_VERSION>` 读取版本。
+## Quick start
+
+Replace `<android-release-tag>` with the tag shown on the Android release page.
+The script usually finds the engine version in the Maven path `1.0.0-<ENGINE_VERSION>`.
 
 ```sh
-TAG='替换为 Android Release 标签'
+TAG='<android-release-tag>'
 sh ./merge_release.sh "$TAG"
 ```
 
-单独合并当前的 iOS 或 Dart SDK 附件时，需要用 `-e` 指定目标 Flutter 发行分支锁定的 40 位 Engine 版本。也可以直接填入这串值。
+For an iOS or Dart SDK release on its own, use `-e` to supply the full 40-character engine hash
+pinned by your Flutter release branch. Read it from your Flutter checkout as shown below,
+or set `ENGINE_VERSION` directly.
 
 ```sh
 ENGINE_VERSION=$(cat /path/to/flutter/bin/internal/engine.version)
-TAG='替换为 iOS 或 Dart SDK Release 标签'
+TAG='<ios-or-dart-sdk-release-tag>'
 sh ./merge_release.sh -e "$ENGINE_VERSION" -o dist-sdk "$TAG"
 ```
 
-## 合并多个 Release
+## Merge multiple releases
 
-选择与目标 Flutter 版本配套的 Android、iOS 和 Dart SDK 标签。脚本会先扫描所有附件中的 Engine 版本，标签顺序不限。
+Choose Android, iOS, and Dart SDK tags built for the same Flutter release. You can pass the tags
+in any order. The script scans all archives for engine versions before extracting them.
 
 ```sh
-ANDROID_TAG='替换为 Android 标签'
-IOS_TAG='替换为 iOS 标签'
-DART_TAG='替换为 Dart SDK 标签'
+ANDROID_TAG='<android-release-tag>'
+IOS_TAG='<ios-release-tag>'
+DART_TAG='<dart-sdk-release-tag>'
 sh ./merge_release.sh -o dist-mobile "$ANDROID_TAG" "$IOS_TAG" "$DART_TAG"
 ```
 
-建议同时传入 `-e "$ENGINE_VERSION"` 核对目标版本。iOS 和 Dart SDK 包本身没有 Engine 标识，脚本无法验证它们的源码是否匹配。发布前请核对构建记录中的 Flutter、Engine 和 Dart 修订版本。
+Add `-e "$ENGINE_VERSION"` before the tags to check any detected version against your target.
+The current iOS and Dart SDK archives contain no engine identifier, so the script cannot verify
+their compatibility. Before publishing, check the Flutter, engine, and Dart revisions in the build logs.
 
-## 合并本地产物
+## Merge local artifacts
 
-把需要合并的 Release ZIP 放在同一个目录下，保留各附件的文件名。跳过 GitHub 自动生成的 `Source code (zip)`。离线合并无需安装 `gh`。
+Place the release ZIPs in one directory and keep their original filenames. Skip GitHub's
+automatically generated `Source code (zip)` archive. This offline mode works without `gh`.
 
 ```sh
 sh ./merge_release.sh -d ./downloads -o dist-local
 ```
 
-若附件不含 Engine 版本，同样需要传入 `-e`。如有 `SHA256SUMS`，请将它和 ZIP 放在一起。校验文件应覆盖目录内的所有 ZIP，使用 `shasum -a 256 *.zip` 的输出格式。校验失败、检测到不同的 Engine 版本或同一路径内容冲突时，脚本会停止并清理临时文件。
+If none of the archives contains an engine version, supply it with `-e`. If you have a
+`SHA256SUMS` file, place it alongside the ZIPs. It must cover every ZIP in the directory
+and use the format produced by `shasum -a 256 *.zip`.
 
-## 命令行参数
+The script stops and removes temporary files if a checksum fails, engine versions differ,
+or two files with different contents map to the same output path.
 
-| 参数 | 说明 |
+## Command-line options
+
+| Option | Description |
 | --- | --- |
-| `-r OWNER/REPO` | 在线下载的来源仓库，默认 `littleGnAl/flutter_build` |
-| `-o DIR` | 输出目录，默认 `dist`。为避免覆盖，重跑时请指定新的目录 |
-| `-e ENGINE_VERSION` | 指定或核对完整的 Engine 版本，不能使用短哈希或 Dart 修订版本 |
-| `-d DIR` | 读取本地目录下的 ZIP 和可选的 `SHA256SUMS`，与在线标签二选一 |
-| `-h` | 显示用法 |
+| `-r OWNER/REPO` | Download assets from this repository. Defaults to `littleGnAl/flutter_build`. |
+| `-o DIR` | Write to a new directory. Defaults to `dist`. Choose a different path if the directory already exists. |
+| `-e ENGINE_VERSION` | Supply or verify the full 40-character engine hash. Short hashes and Dart revisions are invalid here. |
+| `-d DIR` | Read ZIPs and an optional `SHA256SUMS` file from a local directory. Omit release tags in this mode. |
+| `-h` | Show usage. |
 
-## 合并后的目录结构
+## Output directory layout
 
-以下示例使用默认输出目录。实际文件取决于所选附件。
+The files in the output depend on the selected assets. This example uses the default output directory.
 
 ```text
 dist/
@@ -76,25 +94,34 @@ dist/
     └── io/flutter/arm64_v8a_release/1.0.0-<ENGINE_VERSION>/
 ```
 
-- Android 产物移除构建变体的外层目录。共享的 `android-javadoc.zip` 取自 `armv7a-debug`，各架构的 `impeller_sdk.zip` 取自对应的 Debug 包。
-- iOS 按构建模式归档为 `artifacts.zip`。已有的内部 ZIP 保持原样。
-- Dart SDK 按架构重新打包，恢复工具的可执行权限，ZIP 顶层为 `dart-sdk/`。当前 Dart 工作流只构建 macOS 的 arm64 和 x64 版本。
+- **Android** — The script removes the outer build variant directory. It takes the shared
+  `android-javadoc.zip` from `armv7a-debug` and each architecture's `impeller_sdk.zip` from its debug build.
+- **iOS** — The script places each build mode's archive in its own directory as `artifacts.zip`,
+  preserving the original ZIP contents.
+- **Dart SDK** — The script restores executable permissions for SDK tools and creates one ZIP per
+  architecture with `dart-sdk/` at the root. The current Dart workflow builds macOS arm64 and x64 only.
 
-## 发布合并后的产物（可选）
+## Publish the merged artifacts (optional)
 
-### 上传产物
+### Upload the artifacts
 
-选择支持直接通过 HTTPS 下载文件的对象存储、制品仓库或静态文件服务器。将 `dist/flutter_infra_release/` 上传到下载地址下，保留 `flutter_infra_release/` 这一层。以 macOS arm64 为例，Flutter 会请求以下地址。
+Use an object store, artifact repository, or static file server that supports direct HTTPS downloads.
+Upload `dist/flutter_infra_release/` to the download root, keeping the `flutter_infra_release/` directory.
+For example, Flutter on macOS arm64 requests the Dart SDK at the following URL.
 
 ```text
 https://artifacts.example.com/flutter_infra_release/flutter/<ENGINE_VERSION>/dart-sdk-darwin-arm64.zip
 ```
 
-Android Maven 依赖位于 `dist/download.flutter.io/io/flutter/`。可将 `io/flutter/` 下的产物按原有流程发布到 Maven 仓库，并确保 Gradle 能解析对应版本。若使用 Flutter 默认的 Maven 地址，还需在下载地址下提供 `download.flutter.io/`。
+Android Maven artifacts are under `dist/download.flutter.io/io/flutter/`. Use your existing Maven
+publishing process for `io/flutter/` and verify that Gradle can resolve the required versions.
+If you use Flutter's default Maven URL, also serve `download.flutter.io/` under the download root.
 
-### 上传示例（Nexus Raw Repository）
+### Example upload to a Nexus raw repository
 
-以下示例仅上传 Flutter 文件。先设置 `NEXUS_USERNAME` 和 `NEXUS_PASSWORD`，再将 `BASE_URL` 换成自己的 Raw Hosted 仓库地址。使用其他服务时可通过其 CLI、API 或管理控制台保留相同的目录结构。
+This example uploads only the Flutter files. Set `NEXUS_USERNAME` and `NEXUS_PASSWORD`, then replace
+`BASE_URL` with the URL of your Nexus raw hosted repository. For other services, use their CLI, API,
+or web console to preserve the same directory layout.
 
 ```sh
 BASE_URL='https://nexus.example.com/repository/flutter'
@@ -110,17 +137,22 @@ BASE_URL='https://nexus.example.com/repository/flutter'
 )
 ```
 
-### 配置 Flutter SDK
+### Configure the Flutter SDK
 
-确认目标 Flutter 发行分支已将 `bin/internal/engine.version` 提交到 Git，且文件内容与上传目录中的版本一致。将 [FLUTTER_STORAGE_BASE_URL](https://docs.flutter.dev/community/china) 设为下载根地址，使用上面的 Nexus 示例时可直接设置为 `"$BASE_URL"`。
+Check that your Flutter release branch tracks `bin/internal/engine.version` in Git and that its
+contents match the uploaded engine directory name. Set
+[`FLUTTER_STORAGE_BASE_URL`](https://docs.flutter.dev/community/china) to the download root.
+For the Nexus example above, you can use `"$BASE_URL"`.
 
 ```sh
 export FLUTTER_STORAGE_BASE_URL='https://artifacts.example.com'
 ```
 
-### 验证下载
+### Verify downloads
 
-在一份尚未初始化缓存的目标 Flutter SDK 根目录运行以下命令。核对下载地址，并确认 `revision` 与构建自定义 Dart SDK 的 Git 提交一致。
+Run these commands from the root of a fresh Flutter SDK checkout with an empty cache.
+Check the download URL and confirm that `revision` matches the Git commit used to build
+your custom Dart SDK.
 
 ```sh
 ./bin/flutter --version
@@ -128,4 +160,6 @@ cat bin/cache/dart-sdk/revision
 ./bin/flutter precache --android
 ```
 
-验证 iOS 时在 macOS 上改用 `./bin/flutter precache --ios`。下载根地址会影响其他 Flutter 资源，请确保客户端能直接读取所需文件，并补齐目标平台需要的通用资源。脚本仅整理所选附件。
+To verify iOS downloads, run `./bin/flutter precache --ios` on macOS.
+Flutter also uses this download root for other resources. The script merges only the assets you
+select, so make sure clients can download any additional resources your target platforms require.
