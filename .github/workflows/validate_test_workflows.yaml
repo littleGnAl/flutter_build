@@ -4,10 +4,14 @@ on:
     paths:
       - '.github/**'
       - 'scripts/ci/**'
+      - 'scripts/merge_release.sh'
+      - 'release/README.md'
   push:
     paths:
       - '.github/**'
       - 'scripts/ci/**'
+      - 'scripts/merge_release.sh'
+      - 'release/README.md'
 permissions:
   contents: read
 jobs:
