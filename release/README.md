@@ -1,10 +1,16 @@
 # Download and merge release artifacts
 
-Download `merge_release.sh` from the **Assets** section of the GitHub release. Run the commands
-below from the directory where you saved the script. You can use it without cloning the repository.
+## Purpose
 
-The script combines artifacts for a single Flutter engine version into a local directory
-(`dist/` by default). It leaves your Flutter SDK untouched and does not upload any files.
+The Android, iOS, and Dart SDK workflows attach this README and `merge_release.sh` to their
+GitHub releases.
+If you maintain a custom Flutter SDK, use this guide to combine artifacts from these separate
+builds into the directory layout Flutter expects for a single engine version.
+
+The script writes the merged files to `dist/` by default. It leaves your Flutter SDK untouched
+and does not upload any files. The [optional publishing guide](#publish-the-merged-artifacts-optional)
+shows how to host the files and verify that Flutter downloads the Dart SDK for the engine version
+pinned in `bin/internal/engine.version`.
 
 ## Requirements
 
@@ -15,6 +21,9 @@ The script combines artifacts for a single Flutter engine version into a local d
 - Allow enough disk space for downloads, extraction, and the merged files.
 
 ## Quick start
+
+Download `merge_release.sh` from the **Assets** section of the GitHub release. Run the commands
+below from the directory where you saved the script. You can use it without cloning the repository.
 
 Replace `<android-release-tag>` with the tag shown on the Android release page.
 The script usually finds the engine version in the Maven path `1.0.0-<ENGINE_VERSION>`.
