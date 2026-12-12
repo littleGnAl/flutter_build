@@ -55,6 +55,10 @@ their compatibility. Before publishing, check the Flutter, engine, and Dart revi
 Place the release ZIPs in one directory and keep their original filenames. Skip GitHub's
 automatically generated `Source code (zip)` archive. This offline mode works without `gh`.
 
+The script copies the local ZIPs and optional checksum file to a temporary directory before
+validation. Allow space for one extra copy of the ZIPs on the output volume. Changes to the
+source files after this copy do not affect the merge.
+
 ```sh
 sh ./merge_release.sh -d ./downloads -o dist-local
 ```

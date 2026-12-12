@@ -51,7 +51,16 @@ trap 'exit 1' HUP INT TERM
 mkdir "$work/dist"
 
 if [ -n "$local_dir" ]; then
-    set -- "$local_dir"
+    # Validate and extract the same bytes even if the download directory changes.
+    dir=$work/assets.local
+    mkdir "$dir"
+    if [ -f "$local_dir/SHA256SUMS" ]; then
+        cp "$local_dir/SHA256SUMS" "$dir/"
+    fi
+    for asset in "$local_dir"/*.zip; do
+        [ -f "$asset" ] || fail "No release ZIPs in $local_dir"
+        cp "$asset" "$dir/"
+    done
 else
     for tag do
         echo "Downloading $repo @ $tag"
@@ -59,8 +68,8 @@ else
         gh release download --repo "$repo" --dir "$dir" \
             --pattern '*.zip' --pattern SHA256SUMS -- "$tag"
     done
-    set -- "$work"/assets.*
 fi
+set -- "$work"/assets.*
 
 # Resolve the engine before extracting, regardless of tag or asset order.
 for dir do
@@ -72,15 +81,22 @@ for dir do
     for asset in "$dir"/*.zip; do
         [ -f "$asset" ] || fail "No release ZIPs in $dir"
         if [ -f "$dir/SHA256SUMS" ]; then
-            awk -v name="${asset##*/}" 'substr($0, 67) == name { found=1 } END { exit !found }' \
-                "$dir/SHA256SUMS" || fail "No SHA256 for ${asset##*/}"
+            # shasum skips comments. Count only complete text or binary SHA-256 records.
+            ZIP_NAME=${asset##*/} awk '
+                substr($0, 1, 64) ~ /^[[:xdigit:]]+$/ &&
+                substr($0, 65, 2) ~ /^ [ *]$/ &&
+                substr($0, 67) == ENVIRON["ZIP_NAME"] { found=1 }
+                END { exit !found }
+            ' "$dir/SHA256SUMS" || fail "No SHA256 for ${asset##*/}"
         fi
         unzip -Z1 "$asset" > "$work/names"
         unzip -Z -l "$asset" > "$work/modes"
         if grep -Eq '(^/|(^|/)\.\.(/|$)|\\|\^J)' "$work/names" || grep -q '^l' "$work/modes"; then
             fail "Unsafe ZIP entry in $asset"
         fi
+        # Match the paths unzip creates for entries containing /./ or repeated slashes.
         sed -nE '
+            s#/(\./|/)+#/#g
             s#^(\./)?flutter_infra_release/flutter/([^/]+)/.*#\2#p
             s#^(.*/)?download\.flutter\.io/io/flutter/[^/]+/1\.0\.0-([^/]+)/.*#\2#p
         ' "$work/names" > "$work/versions"

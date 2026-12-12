@@ -160,6 +160,55 @@ cp "release assets/$1/bundle.zip" "$target/"
             self.merge("-d", self.assets, success=False)
             self.assertFalse(self.dist.exists())
 
+    def test_commented_checksum_does_not_cover_a_zip(self):
+        first = self.make_zip("a.zip", {f"{RAW}/ios/artifacts.zip": b"ios"})
+        second = self.make_zip("b file.zip", {f"{RAW}/ios-profile/artifacts.zip": b"profile"})
+        sums = self.assets / "SHA256SUMS"
+        a = hashlib.sha256(first.read_bytes()).hexdigest()
+        b = hashlib.sha256(second.read_bytes()).hexdigest()
+        sums.write_text(f"{a}  a.zip\n#{b[1:]}  b file.zip\n")
+        result = self.merge("-d", self.assets, success=False)
+        self.assertIn("No SHA256 for b file.zip", result.stderr)
+        self.assertFalse(self.dist.exists())
+        sums.write_text(f"# Release assets\n{a}  a.zip\n{b} *b file.zip\n")
+        self.merge("-d", self.assets)
+
+    def test_maven_version_is_checked_after_normalizing_zip_paths(self):
+        for index, separator in enumerate(("/./", "//", "/.//./")):
+            with self.subTest(separator=separator):
+                path = MAVEN.replace("flutter/arm64", f"flutter{separator}arm64")
+                self.make_zip("maven.zip", {f"arm64-release/{path}/engine.jar": b"jar"})
+                output = self.root / f"mismatch-{index}"
+                result = self.merge("-d", self.assets, "-e", "b" * 40, "-o", output, success=False)
+                self.assertIn("Mixed engine versions", result.stderr)
+                self.assertFalse(output.exists())
+        self.merge("-d", self.assets)
+        self.assertEqual((self.dist / MAVEN / "engine.jar").read_bytes(), b"jar")
+
+    def test_local_merge_uses_the_same_zips_and_bytes_in_both_passes(self):
+        original = self.make_zip("app.zip", {f"{RAW}/ios/artifacts.zip": b"original"})
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        (self.assets / "SHA256SUMS").write_text(f"{digest}  app.zip\n")
+        self.make_zip("pending/replacement.zip", {f"{RAW}/ios/artifacts.zip": b"changed"})
+        self.make_zip("pending/late.zip", {f"{RAW}/ios-profile/artifacts.zip": b"late"})
+        # Change the source after the ZIP listing, without relying on timing or sleeps.
+        unzip = self.root / "unzip"
+        unzip.write_text("""#!/bin/sh
+set -eu
+command -p unzip "$@"
+if [ "$1" = "-Z" ]; then
+  cd "release assets"
+  cat pending/replacement.zip > app.zip
+  mv pending/late.zip .
+fi
+""")
+        unzip.chmod(0o755)
+        self.merge("-d", self.assets)
+        self.assertTrue((self.assets / "late.zip").is_file())
+        self.assertNotEqual(hashlib.sha256(original.read_bytes()).hexdigest(), digest)
+        self.assertEqual((self.dist / RAW / "ios/artifacts.zip").read_bytes(), b"original")
+        self.assertFalse((self.dist / RAW / "ios-profile/artifacts.zip").exists())
+
     def test_mixed_versions_and_conflicts_do_not_leave_partial_output(self):
         self.make_zip("raw.zip", {f"{RAW}/engine_stamp.json": b"one"})
         self.merge("-d", self.assets, "-e", "b" * 40, success=False)
