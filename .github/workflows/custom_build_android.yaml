@@ -407,7 +407,10 @@ jobs:
       with:
         tag_name: ${{ env.TAG_NAME }}
         name: Flutter Artifacts Android ${{ env.TAG_NAME }}
-        files: release-assets/*.zip
+        files: |
+          release-assets/*.zip
+          release/README.md
+          scripts/merge_release.sh
         fail_on_unmatched_files: true
         draft: false
         prerelease: false

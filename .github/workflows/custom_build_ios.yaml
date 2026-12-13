@@ -637,7 +637,11 @@ jobs:
       with:
         tag_name: ${{ env.TAG_NAME }}
         name: Flutter Artifacts iOS ${{ env.TAG_NAME }}
-        files: ${{ env.ZIP_NAME }}
+        files: |
+          ${{ env.ZIP_NAME }}
+          release/README.md
+          scripts/merge_release.sh
+        fail_on_unmatched_files: true
         draft: false
         prerelease: false
       env:
